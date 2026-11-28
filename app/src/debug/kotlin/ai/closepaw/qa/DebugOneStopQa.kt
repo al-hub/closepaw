@@ -1044,10 +1044,16 @@ internal object DebugOneStopQa {
             }
         }
     }
-    internal fun saveBatch(context: Context, id: String, state: String, reason: String,
-                           results: List<JsonObject>, run: DebugQaApprovedRun) {
+    internal fun buildBatchSnapshot(
+        context: Context,
+        id: String,
+        state: String,
+        reason: String,
+        results: List<JsonObject>,
+        run: DebugQaApprovedRun,
+    ): JsonObject {
         require(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
-        val snapshot = buildJsonObject {
+        return buildJsonObject {
             put("schema_version", 3); put("batch_id", id)
             put("source_commit", BuildConfig.CAPTURE_QA_SOURCE_SHA)
             put("version_name", BuildConfig.VERSION_NAME); put("version_code", BuildConfig.VERSION_CODE)
@@ -1064,6 +1070,7 @@ internal object DebugOneStopQa {
             put("repetitions_requested", run.request.mode.repetitions)
             put("repetitions_completed", results.count { it["outcome"]?.jsonPrimitive?.content == "PASS" })
             put("runs", JsonArray(results))
+            put("timeout_budgets", DebugQaTimeoutBudgets.json())
             put("request_confirmed_at_epoch_ms", run.request.confirmedAtEpochMs)
             run.request.confirmedAtElapsedMs?.let { put("request_confirmed_at_elapsed_realtime_ms", it) }
             put("approval_completed_at_epoch_ms", run.approvedAtEpochMs)
@@ -1071,11 +1078,82 @@ internal object DebugOneStopQa {
             put("last_updated_epoch_ms", System.currentTimeMillis())
             put("last_updated_elapsed_realtime_ms", SystemClock.elapsedRealtime())
         }
+    }
+
+    internal fun saveBatch(context: Context, id: String, state: String, reason: String,
+                           results: List<JsonObject>, run: DebugQaApprovedRun) {
+        val snapshot = buildBatchSnapshot(context, id, state, reason, results, run)
         synchronized(batchFileLock) {
-            atomicWrite(batchFile(context), snapshot)
             if (state != "IN_PROGRESS" && id.matches(Regex("[a-f0-9-]{36}"))) {
-                atomicWrite(File(context.filesDir, "debug-qa/history/batch-$id.json"), snapshot)
+                runCatching { atomicWrite(File(context.filesDir, "debug-qa/history/batch-$id.json"), snapshot) }
             }
+            atomicWrite(batchFile(context), snapshot)
+        }
+    }
+
+    internal fun persistTerminalBatchAndExport(
+        context: Context,
+        id: String,
+        canonicalBatch: JsonObject,
+        run: DebugQaApprovedRun,
+        lastRun: JsonObject? = null,
+    ): DebugQaCanonicalPersistence.BatchResult {
+        require(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
+        return synchronized(batchFileLock) {
+            DebugQaCanonicalPersistence.persistBatchAndExport(
+                canonicalBatch = canonicalBatch,
+                writeHistory = { snapshot ->
+                    check(id.matches(Regex("[a-f0-9-]{36}")))
+                    atomicWrite(File(context.filesDir, "debug-qa/history/batch-$id.json"), snapshot)
+                },
+                writeLatest = { snapshot -> atomicWrite(batchFile(context), snapshot) },
+                exportEnabled = run.request.exportGrant != null,
+                exportBatch = { snapshot ->
+                    DebugQaDownloadExport.complete(
+                        context = context,
+                        run = run,
+                        batchId = id,
+                        canonicalBatch = snapshot,
+                        lastRun = lastRun,
+                    ).name
+                },
+            )
+        }
+    }
+
+    /**
+     * Storage-only recovery for an already-committed canonical batch in history/latest.
+     * Performs ZERO input execution and ZERO key replay.
+     */
+    internal fun recoverBatchStorageAndExport(
+        context: Context,
+        batchId: String,
+        exportGrant: String? = null,
+        recoverHistory: Boolean = true,
+        recoverLatest: Boolean = true,
+        recoverExport: Boolean = exportGrant != null,
+    ): DebugQaCanonicalPersistence.BatchResult? {
+        val canonical = batchResultById(context, batchId) ?: return null
+        return synchronized(batchFileLock) {
+            DebugQaCanonicalPersistence.recoverBatchStorageAndExport(
+                canonicalBatch = canonical,
+                recoverHistory = recoverHistory,
+                recoverLatest = recoverLatest,
+                recoverExport = recoverExport,
+                writeHistory = { snapshot ->
+                    atomicWrite(File(context.filesDir, "debug-qa/history/batch-$batchId.json"), snapshot)
+                },
+                writeLatest = { snapshot -> atomicWrite(batchFile(context), snapshot) },
+                exportBatch = { snapshot ->
+                    DebugQaDownloadExport.completeFromCanonical(
+                        context = context,
+                        batchId = batchId,
+                        exportGrant = exportGrant,
+                        canonicalBatch = snapshot,
+                        lastRun = lastResult(context)?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId },
+                    ).name
+                },
+            )
         }
     }
     /** Read-only persisted checkpoint, never an authorization or replay token. */
@@ -1093,14 +1171,18 @@ internal object DebugOneStopQa {
             }
     }
 
-    private fun write(context: Context, result: JsonObject) {
-        atomicWrite(reportFile(context), result)
-        if (result["outcome"]?.jsonPrimitive?.content != "IN_PROGRESS") {
-            val id = result["run_id"]?.jsonPrimitive?.content.orEmpty()
-            if (id.matches(Regex("[a-f0-9-]{36}"))) {
-                atomicWrite(File(context.filesDir, "debug-qa/history/$id.json"), result)
-            }
+    private fun writeRunHistory(context: Context, result: JsonObject) {
+        val id = result["run_id"]?.jsonPrimitive?.content.orEmpty()
+        if (id.matches(Regex("[a-f0-9-]{36}"))) {
+            atomicWrite(File(context.filesDir, "debug-qa/history/$id.json"), result)
         }
+    }
+
+    private fun write(context: Context, result: JsonObject) {
+        if (result["outcome"]?.jsonPrimitive?.content != "IN_PROGRESS") {
+            runCatching { writeRunHistory(context, result) }
+        }
+        atomicWrite(reportFile(context), result)
     }
 
     private fun atomicWrite(file: File, result: JsonObject) {
@@ -1211,7 +1293,7 @@ internal object DebugOneStopQa {
         // bypass Android background-activity-launch restrictions.
         ctx.stage = "await_chrome"
         ctx.checkpoint("waiting_for_visible_activity_chrome_launch")
-        val deadline = SystemClock.elapsedRealtime() + 60_000L
+        val deadline = SystemClock.elapsedRealtime() + DebugQaTimeoutBudgets.CHROME_FOREGROUND_MS
         var foreground = false
         while (SystemClock.elapsedRealtime() < deadline) {
             currentCoroutineContext().ensureActive()
@@ -1299,12 +1381,18 @@ internal object DebugOneStopQa {
                 ctx.attempts = progress.attempts
                 ctx.uncertain = progress.uncertain
                 ctx.stage = progress.stage
+                progress.latestEngineCheckpoint?.let { ctx.recordEngineCheckpoint(it) }
                 ctx.checkpoint(reason)
             }
             ctx.verifiedKeys = execution.progress.verified
             ctx.attempts = execution.progress.attempts
             ctx.uncertain = execution.progress.uncertain
             ctx.stage = execution.progress.stage
+            execution.progress.latestEngineCheckpoint?.let { ctx.latestEngineCheckpoint = it }
+            if (execution.engineCheckpoints.isNotEmpty()) {
+                ctx.engineCheckpoints.clear()
+                ctx.engineCheckpoints.addAll(execution.engineCheckpoints)
+            }
             ctx.keyEvidence.addAll(execution.evidence)
             ctx.diagnosticDurationMs += execution.observationElapsedMs
             ctx.diagnosticReadCount += execution.followUpNativeReads
@@ -1324,7 +1412,14 @@ internal object DebugOneStopQa {
                     else null
                 }
                 if (committedPass != null) {
-                    committedPass.also { write(context, it) }
+                    // Canonical PASS is linearized and immutable; storage faults are isolated and
+                    // never downgrade PASS or trigger input replay.
+                    DebugQaCanonicalPersistence.persistRun(
+                        canonical = committedPass,
+                        writeHistory = { snapshot -> writeRunHistory(context, snapshot) },
+                        writeLatest = { snapshot -> atomicWrite(reportFile(context), snapshot) },
+                        publishLive = { ctx.publishLive() },
+                    ).resultWithPersistence
                 } else {
                     ctx.uncertain = ctx.uncertain || ctx.attempts > 0
                     ctx.stop("control_authority_revoked")
@@ -1450,8 +1545,13 @@ internal object DebugOneStopQa {
                 ctx.stage = "structure_diagnostic_saved"
                 ctx.qaState = "DIAGNOSTICS_COMPLETE"
                 ctx.recordStep("structure_diagnostic", "PASS", "structural_key_evidence_captured_without_input")
-                return ctx.result("DIAGNOSTIC_COMPLETE", "structural_key_evidence_captured_without_input")
-                    .also { write(ctx.context, it); ctx.publishLive() }
+                val canonicalDiagnostic = ctx.result("DIAGNOSTIC_COMPLETE", "structural_key_evidence_captured_without_input")
+                return DebugQaCanonicalPersistence.persistRun(
+                    canonical = canonicalDiagnostic,
+                    writeHistory = { snapshot -> writeRunHistory(ctx.context, snapshot) },
+                    writeLatest = { snapshot -> atomicWrite(reportFile(ctx.context), snapshot) },
+                    publishLive = { ctx.publishLive() },
+                ).resultWithPersistence
             }
             if (ctx.firstFailureCode == null) ctx.firstFailureCode = reason
             ctx.failureCount++
@@ -1512,6 +1612,9 @@ internal object DebugOneStopQa {
         var layoutSwitchAttempts = 0
         var layoutSwitchConfirmed = false
         var recoveryAttempts = 0
+        var latestEngineCheckpoint: JsonObject? = null
+        val engineCheckpoints = mutableListOf<JsonObject>()
+        var checkpointWriteFailures = 0
         val started = SystemClock.elapsedRealtime()
         val startedEpochMs = System.currentTimeMillis()
         var awaitChromeCompletedEpochMs: Long? = null
@@ -1519,6 +1622,11 @@ internal object DebugOneStopQa {
         var sessionStartedEpochMs: Long? = null
         var sessionStartedElapsedMs: Long? = null
         var newTabEvidence = "none"
+
+        fun recordEngineCheckpoint(checkpoint: JsonObject) {
+            latestEngineCheckpoint = checkpoint
+            if (engineCheckpoints.size < 16) engineCheckpoints += checkpoint else engineCheckpoints[15] = checkpoint
+        }
 
         fun recordPrepared(prepared: ChromeReady) {
             nativePreflightRefusal = prepared.nativeRefusal
@@ -1655,6 +1763,10 @@ internal object DebugOneStopQa {
             put("goal_verified", outcome == "PASS" && verifiedKeys == SixKey.labels.size)
             put("elapsed_ms", SystemClock.elapsedRealtime() - started)
             put("repetitions_completed", if (outcome == "PASS") 1 else 0)
+            put("timeout_budgets", DebugQaTimeoutBudgets.json())
+            latestEngineCheckpoint?.let { put("latest_engine_checkpoint", it) }
+            if (engineCheckpoints.isNotEmpty()) put("engine_checkpoints", JsonArray(engineCheckpoints))
+            if (checkpointWriteFailures > 0) put("checkpoint_write_failures", checkpointWriteFailures)
             preflightFacts?.let { put("editor_preflight_checks", it.redactedJson()) }
             // A native fixed reason code only: never store Chrome content, package text or pixels.
             nativePreflightRefusal?.takeIf {
@@ -1676,8 +1788,10 @@ internal object DebugOneStopQa {
         }
 
         fun checkpoint(why: String) {
-            write(context, result("IN_PROGRESS", why))
-            publishLive()
+            if (runCatching { write(context, result("IN_PROGRESS", why)) }.isFailure) {
+                checkpointWriteFailures++
+            }
+            runCatching { publishLive() }.onFailure { checkpointWriteFailures++ }
         }
 
         fun stop(why: String): JsonObject {
@@ -1688,8 +1802,13 @@ internal object DebugOneStopQa {
             if (terminal.shouldRecordStep) {
                 recordStep(stage, if (uncertain) "UNKNOWN" else "FAILED", why)
             }
-            return result(if (uncertain) "UNKNOWN" else "BLOCKED", why)
-                .also { write(context, it); publishLive() }
+            val canonical = result(if (uncertain) "UNKNOWN" else "BLOCKED", why)
+            return DebugQaCanonicalPersistence.persistRun(
+                canonical = canonical,
+                writeHistory = { snapshot -> writeRunHistory(context, snapshot) },
+                writeLatest = { snapshot -> atomicWrite(reportFile(context), snapshot) },
+                publishLive = { publishLive() },
+            ).resultWithPersistence
         }
     }
 }

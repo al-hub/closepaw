@@ -155,15 +155,23 @@ internal class SharedQaRecoveryBudget(
 internal object DisplayObservationRecoveryPolicy {
     const val MAX_READ_ONLY_RECOVERIES = 3
 
+    private val isolatedCaptureTransientRefusals = setOf(
+        "display_isolated_screenshot_timeout",
+        "display_isolated_screenshot_throttled",
+    )
+
     private val readOnlyObservationRefusals = setOf(
         "display_window_changed_during_capture",
         "visual_post_screen_changed",
-    )
+    ) + isolatedCaptureTransientRefusals
 
     private val preDispatchNoEffectRefusals = readOnlyObservationRefusals + setOf(
         "display_window_changed_since_observation",
         "screen_changed",
     )
+
+    fun isIsolatedCaptureTransientRefusal(reason: String?): Boolean =
+        reason != null && reason in isolatedCaptureTransientRefusals
 
     private val recoverableRecaptureReasons = setOf(
         "screen_changed",

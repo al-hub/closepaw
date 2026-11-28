@@ -67,7 +67,8 @@ internal object DebugKeyboardEvidence {
 
     internal const val MAX_STRUCTURE_OBSERVATIONS = DisplayObservationRecoveryPolicy.MAX_READ_ONLY_RECOVERIES
     internal fun mayRetryStructure(reason: String, observations: Int, authority: Boolean, unknown: Boolean): Boolean =
-        reason == "display_window_changed_during_capture" &&
+        (reason == "display_window_changed_during_capture" ||
+            DisplayObservationRecoveryPolicy.isIsolatedCaptureTransientRefusal(reason)) &&
             DisplayObservationRecoveryPolicy.mayRecoverPreExecution(
                 reason = reason,
                 recoveriesUsed = observations - 1,

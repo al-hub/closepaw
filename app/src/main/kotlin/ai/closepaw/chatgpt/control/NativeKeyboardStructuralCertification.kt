@@ -79,6 +79,18 @@ internal data class AutonomousKeyboardDispatchContext(
 }
 
 /**
+ * Lightweight pre-touch boundary guard context for semantic keyboard actions (e.g.
+ * SEMANTIC_KEY Korean layout switch) that do not carry an AutonomousKeyboardDispatchContext
+ * visual_key ledger token, ensuring both visual and semantic routes pass through the exact
+ * same two-stage GestureDispatchGate pre-Binder and post-Binder refusal checks.
+ */
+internal class PreTouchBoundaryGuard(
+    val preTouchBoundaryRefusal: () -> String?,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<PreTouchBoundaryGuard>
+}
+
+/**
  * Thread-safe single-active-sequence ledger and single-use step-nonce tracker for
  * debug autonomous keyboard dispatch. Prevents overlapping sequences, out-of-order
  * steps, stale sequence nonces, and step-nonce replay.

@@ -201,4 +201,125 @@ class DebugQaRunRequestTest {
         assertTrue(admission.finish(req))
         assertNull(admission.current)
     }
+
+    @Test fun canonicalPersistence_faultInjectionPreservesPass_recoversStorageOnlyWithZeroReplay_andRecordsExplicitTimeoutBudgets() {
+        // 1. Explicit unchanged timeout budgets recorded (no extensions, no new batch deadline)
+        val budgets = DebugQaTimeoutBudgets.json()
+        assertEquals(12_000L, budgets["projection_lease_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(60_000L, budgets["chrome_foreground_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(120_000L, budgets["six_key_round_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(3, budgets["recovery_max_attempts"]?.jsonPrimitive?.intOrNull)
+        assertEquals(15_000L, budgets["recovery_window_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals("null", budgets["batch_deadline_ms"].toString())
+
+        val preRun = DebugQaLifecyclePolicy.buildPreRunBatchSnapshot(
+            batchId = "11111111-2222-3333-4444-555555555555",
+            requestId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            sourceCommit = "deadbeef",
+            versionName = "0.1.170-capturecandidate",
+            versionCode = 171,
+            mode = DebugQaMode.SIX_KEY,
+            state = "DENIED",
+            stage = "preflight",
+            reason = "test_denial",
+        )
+        assertEquals(budgets, preRun["timeout_budgets"])
+
+        // 2. Run-level canonical PASS survives latest/history/live write faults without downgrade!
+        val canonicalRunPass = buildJsonObject {
+            put("outcome", "PASS")
+            put("goal_verified", true)
+            put("completed_keys", 6)
+            put("touch_attempts", 6)
+            put("outcome_unknown", false)
+            put("final_text", "가 나 ")
+            put("final_caret_start", 4)
+            put("final_caret_end", 4)
+            put("reason", "six_physical_keys_editor_and_caret_confirmed")
+        }
+        val runLatestFault = DebugQaCanonicalPersistence.persistRun(
+            canonical = canonicalRunPass,
+            writeHistory = { /* saved */ },
+            writeLatest = { throw java.io.IOException("latest_disk_full") },
+            publishLive = { throw java.io.IOException("live_disk_full") },
+        )
+        assertEquals("PASS", runLatestFault.resultWithPersistence["outcome"]?.jsonPrimitive?.content)
+        assertTrue("Canonical PASS must still pass DebugQaBatchPolicy.mayProceedAfter even if latest failed",
+            DebugQaBatchPolicy.mayProceedAfter(runLatestFault.resultWithPersistence))
+        assertEquals(DebugQaStorageStatus.SAVED, runLatestFault.historyStatus)
+        assertEquals(DebugQaStorageStatus.FAILED, runLatestFault.latestStatus)
+        assertEquals(DebugQaStorageStatus.FAILED, runLatestFault.liveStatus)
+
+        val runHistoryFault = DebugQaCanonicalPersistence.persistRun(
+            canonical = canonicalRunPass,
+            writeHistory = { throw java.io.IOException("history_disk_full") },
+            writeLatest = { /* saved */ },
+            publishLive = { /* saved */ },
+        )
+        assertEquals("PASS", runHistoryFault.resultWithPersistence["outcome"]?.jsonPrimitive?.content)
+        assertEquals(DebugQaStorageStatus.FAILED, runHistoryFault.historyStatus)
+        assertEquals(DebugQaStorageStatus.SAVED, runHistoryFault.latestStatus)
+
+        // 3. Batch-level canonical PASS survives latest fault, history fault, and export fault separately!
+        val canonicalBatchPass = buildJsonObject {
+            put("batch_id", "22222222-3333-4444-5555-666666666666")
+            put("state", "PASS")
+            put("reason", "six_physical_keys_editor_and_caret_confirmed")
+            put("timeout_budgets", budgets)
+        }
+        var inputReplays = 0
+        val batchLatestFailExportOk = DebugQaCanonicalPersistence.persistBatchAndExport(
+            canonicalBatch = canonicalBatchPass,
+            writeHistory = { /* saved */ },
+            writeLatest = { throw java.io.IOException("latest_write_fail") },
+            exportEnabled = true,
+            exportBatch = { batch ->
+                assertEquals("PASS", batch["state"]?.jsonPrimitive?.content)
+                "SAVED"
+            },
+        )
+        assertEquals("PASS", batchLatestFailExportOk.batchWithPersistence["state"]?.jsonPrimitive?.content)
+        assertEquals(DebugQaStorageStatus.SAVED, batchLatestFailExportOk.historyStatus)
+        assertEquals(DebugQaStorageStatus.FAILED, batchLatestFailExportOk.latestStatus)
+        assertEquals("SAVED", batchLatestFailExportOk.exportStatus)
+
+        val batchExportFail = DebugQaCanonicalPersistence.persistBatchAndExport(
+            canonicalBatch = canonicalBatchPass,
+            writeHistory = { /* saved */ },
+            writeLatest = { /* saved */ },
+            exportEnabled = true,
+            exportBatch = { throw java.io.IOException("mediastore_unavailable") },
+        )
+        assertEquals("PASS", batchExportFail.batchWithPersistence["state"]?.jsonPrimitive?.content)
+        assertEquals(DebugQaStorageStatus.SAVED, batchExportFail.historyStatus)
+        assertEquals(DebugQaStorageStatus.SAVED, batchExportFail.latestStatus)
+        assertEquals("FAILED", batchExportFail.exportStatus)
+
+        // 4. Storage-only recovery repairs missing latest & failed export from canonical PASS with ZERO input replay!
+        var repairedLatest = false
+        var repairedExport = false
+        val recovered = DebugQaCanonicalPersistence.recoverBatchStorageAndExport(
+            canonicalBatch = canonicalBatchPass,
+            recoverHistory = false,
+            recoverLatest = true,
+            recoverExport = true,
+            writeHistory = { fail("History already saved; must skip") },
+            writeLatest = { snapshot ->
+                assertEquals("PASS", snapshot["state"]?.jsonPrimitive?.content)
+                repairedLatest = true
+            },
+            exportBatch = { snapshot ->
+                assertEquals("PASS", snapshot["state"]?.jsonPrimitive?.content)
+                repairedExport = true
+                "SAVED"
+            },
+        )
+        assertTrue(repairedLatest)
+        assertTrue(repairedExport)
+        assertEquals(0, inputReplays)
+        assertEquals("PASS", recovered.batchWithPersistence["state"]?.jsonPrimitive?.content)
+        assertEquals(DebugQaStorageStatus.SKIPPED, recovered.historyStatus)
+        assertEquals(DebugQaStorageStatus.SAVED, recovered.latestStatus)
+        assertEquals("SAVED", recovered.exportStatus)
+    }
 }

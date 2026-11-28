@@ -418,8 +418,8 @@ class DebugQaRunnerService : Service() {
         fun save(state: String, reason: String) =
             DebugOneStopQa.saveBatch(applicationContext, batchId, state, reason, results, run)
         try {
-            save("IN_PROGRESS", "projection_starting")
-            val projection = withTimeoutOrNull(12_000L) {
+            runCatching { save("IN_PROGRESS", "projection_starting") }
+            val projection = withTimeoutOrNull(DebugQaTimeoutBudgets.PROJECTION_LEASE_MS) {
                 var lease = ProjectionImageTransport.active()?.takeIf { it.screenObservationAllowed() }
                 while (gate.generation == run.projectionGeneration && lease == null) {
                     delay(150L)
@@ -461,7 +461,8 @@ class DebugQaRunnerService : Service() {
                     }
                     // Strictly bound to immediately preceding verified 6-key PASS in the same batch.
                     priorVerifiedBenchmarkText = DebugOneStopQa.SixKey.expected(6)
-                    save("IN_PROGRESS", "between_repetitions")
+                    // Intermediate checkpoint storage faults must never abort or downgrade a verified PASS.
+                    runCatching { save("IN_PROGRESS", "between_repetitions") }
                     delay(500L)
                 }
             }
@@ -481,11 +482,19 @@ class DebugQaRunnerService : Service() {
                     terminal = "UNKNOWN"
                     reason = "input_effect_unconfirmed"
                 }
-                val saved = runCatching { save(terminal, reason) }.isSuccess
-                val export = if (saved) DebugQaDownloadExport.complete(applicationContext, run, batchId)
-                    else if (request.exportGrant == null) DebugQaExportOutcome.NOT_ENABLED
-                    else DebugQaExportOutcome.FAILED
-                record(DebugQaStatus(request, terminal, if (saved) reason else "qa_checkpoint_write_failed",
+                // Build immutable canonical batch result once; isolate history, latest, and export faults
+                // so persistence/export errors never downgrade canonical PASS or trigger input replay.
+                val canonicalBatch = DebugOneStopQa.buildBatchSnapshot(
+                    applicationContext, batchId, terminal, reason, results, run,
+                )
+                val persisted = DebugOneStopQa.persistTerminalBatchAndExport(
+                    applicationContext, batchId, canonicalBatch, run, results.lastOrNull(),
+                )
+                val export = runCatching { DebugQaExportOutcome.valueOf(persisted.exportStatus) }
+                    .getOrDefault(if (request.exportGrant == null) DebugQaExportOutcome.NOT_ENABLED else DebugQaExportOutcome.FAILED)
+                val storageSaved = persisted.historyStatus == DebugQaStorageStatus.SAVED ||
+                    persisted.latestStatus == DebugQaStorageStatus.SAVED
+                record(DebugQaStatus(request, terminal, if (storageSaved) reason else "qa_checkpoint_write_failed",
                     export, batchId))
             }
         }

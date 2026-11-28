@@ -455,12 +455,16 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         expectedEpoch: Long? = null,
         recoveryBudget: SharedQaRecoveryBudget? = null,
         deadlineExpired: () -> Boolean = { false },
+        initialKeyInRecovery: Boolean = false,
+        onKeyCheckpoint: ((JsonObject) -> Unit)? = null,
     ): OperationResult = visualKeySequenceInternal(
         input,
         expectedEpoch,
         autonomousProof = autonomousProof,
         externalRecoveryBudget = recoveryBudget,
         deadlineExpired = deadlineExpired,
+        initialKeyInRecovery = initialKeyInRecovery,
+        onKeyCheckpoint = onKeyCheckpoint,
     )
 
     /**
@@ -473,6 +477,9 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         input: JsonObject,
         autonomousProof: AutonomousKeyboardSequenceProof,
         expectedEpoch: Long? = null,
+        recoveryBudget: SharedQaRecoveryBudget? = null,
+        deadlineExpired: () -> Boolean = { false },
+        inRecovery: Boolean = false,
     ): OperationResult {
         var attempted = false
         fun stop(reason: String, unknown: Boolean = false, visualSourceFailure: JsonObject? = null): OperationResult {
@@ -500,12 +507,29 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         if (input["observation_id"]?.jsonPrimitive?.contentOrNull != original.id) {
             return stop("stale_observation")
         }
+        val anchorEpoch = original.epoch
         val session = port.session()?.takeIf {
             it.explicit && it.state == ControlSession.State.ACTIVE &&
                 it.id == input["session_id"]?.jsonPrimitive?.contentOrNull &&
-                it.epoch == original.epoch &&
+                it.epoch == anchorEpoch &&
                 (expectedEpoch == null || it.epoch == expectedEpoch)
         } ?: return stop("explicit_active_session_required")
+        fun sessionCurrent() = allowed() && port.session() === session &&
+            session.explicit && session.state == ControlSession.State.ACTIVE &&
+            session.id == input["session_id"]?.jsonPrimitive?.contentOrNull && session.epoch == anchorEpoch
+        val consent = ai.closepaw.security.ImageRevocationAuthority.currentEpoch
+        fun sameImageConsent() = ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consent
+        val switchInRecovery = inRecovery || recoveryBudget?.isEpisodeStarted() == true
+        val nativeBoundaryRefusal: () -> String? = {
+            when {
+                !sessionCurrent() -> "control_session_changed_observe_again"
+                !sameImageConsent() -> "screen_share_revoked"
+                deadlineExpired() -> "six_key_sequence_deadline_exceeded"
+                switchInRecovery && recoveryBudget != null && !recoveryBudget.withinWindow() ->
+                    "recovery_episode_elapsed_budget"
+                else -> null
+            }
+        }
         val proof = original.verificationFrame.visual ?: return stop("keyboard_visual_required")
         if (input["visual_id"]?.jsonPrimitive?.contentOrNull != proof.id ||
             autonomousProof.sessionId != session.id ||
@@ -539,6 +563,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         val verifiedCrop = structural.crop ?: return stop(structural.failureStage ?: "layout_switch_unverified")
         if (verifiedCrop != step.crop) return stop("layout_switch_crop_mismatch")
 
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        nativeBoundaryRefusal()?.let { return stop(it, unknown = false) }
         if (!port.beginAutonomousKeyboardSequence(autonomousProof.nonce, session.id, session.epoch, 1)) {
             return stop("autonomous_sequence_busy")
         }
@@ -567,6 +593,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 imageOnly = false,
                 expectedNativeLabels = emptySet(),
                 kind = AutonomousDispatchKind.KOREAN_LAYOUT_SWITCH,
+                preTouchBoundaryRefusal = nativeBoundaryRefusal,
             )
             kotlinx.coroutines.withContext(KeyboardWindowTrace(0, 1, false) + dispatchContext) {
                 actionNative(actionInput, original)
@@ -615,12 +642,112 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         )
     }
 
+    /**
+     * Debug-only internal entry point for a guarded semantic ("key") Korean layout switch
+     * (reachable via unique "한영" or multi-child clickable "한/영" candidates from
+     * NativeKeyboardStructuralCertification.findUniqueKoreanLayoutSwitchCandidate).
+     * Enforces the exact same session/epoch/consent/cancel/120s/in-flight-15s boundary
+     * before and after OS/Binder guards via PreTouchBoundaryGuard -> GestureDispatchGate.
+     */
+    internal suspend fun semanticKoreanLayoutSwitchAutonomous(
+        input: JsonObject,
+        expectedEpoch: Long? = null,
+        recoveryBudget: SharedQaRecoveryBudget? = null,
+        deadlineExpired: () -> Boolean = { false },
+        inRecovery: Boolean = false,
+    ): OperationResult {
+        var attempted = false
+        fun stop(reason: String, unknown: Boolean = false): OperationResult {
+            current = null
+            if (unknown) keyboardCheckpoint = null
+            return OperationResult(success = false, summary = reason, data = buildJsonObject {
+                put("reason_code", reason)
+                put("confirmation_mode", "autonomous_debug_semantic_layout_switch")
+                put("external_visual_review_confirmed", false)
+                put("action_attempted", attempted)
+                put("layout_switch_attempted", attempted)
+                put("layout_switch_confirmed", false)
+                put("outcome_unknown", unknown)
+                put("input_method", "semantic_keyboard_layout_switch")
+            })
+        }
+        if (!allowed()) return stop("generic_control_disabled")
+        if (!port.allowsAutonomousDebugKeyboardProof) return stop("autonomous_keyboard_proof_not_allowed")
+        if (input["action"]?.jsonPrimitive?.contentOrNull != "key") {
+            return stop("semantic_layout_switch_action_invalid")
+        }
+        val original = current ?: return stop("observation_required")
+        if (input["observation_id"]?.jsonPrimitive?.contentOrNull != original.id) {
+            return stop("stale_observation")
+        }
+        val anchorEpoch = original.epoch
+        val session = port.session()?.takeIf {
+            it.explicit && it.state == ControlSession.State.ACTIVE &&
+                it.id == input["session_id"]?.jsonPrimitive?.contentOrNull &&
+                it.epoch == anchorEpoch &&
+                (expectedEpoch == null || it.epoch == expectedEpoch)
+        } ?: return stop("explicit_active_session_required")
+        fun sessionCurrent() = allowed() && port.session() === session &&
+            session.explicit && session.state == ControlSession.State.ACTIVE &&
+            session.id == input["session_id"]?.jsonPrimitive?.contentOrNull && session.epoch == anchorEpoch
+        val consent = ai.closepaw.security.ImageRevocationAuthority.currentEpoch
+        fun sameImageConsent() = ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consent
+        val switchInRecovery = inRecovery || recoveryBudget?.isEpisodeStarted() == true
+        val nativeBoundaryRefusal: () -> String? = {
+            when {
+                !sessionCurrent() -> "control_session_changed_observe_again"
+                !sameImageConsent() -> "screen_share_revoked"
+                deadlineExpired() -> "six_key_sequence_deadline_exceeded"
+                switchInRecovery && recoveryBudget != null && !recoveryBudget.withinWindow() ->
+                    "recovery_episode_elapsed_budget"
+                else -> null
+            }
+        }
+        val requestedNodeId = input["node_id"]?.jsonPrimitive?.intOrNull
+            ?: return stop("target_not_in_observation")
+        val node = original.frame.nodes.singleOrNull { it.id == requestedNodeId }
+            ?: return stop("target_not_in_observation")
+        if (node.keyboardKey.lowercase() !in setOf("한/영", "한영") ||
+            KeyboardKeyPolicy.identify(
+                node.text, node.description, node.className, node.clickable, node.textEntryKey,
+            )?.kind != KeyboardKeyPolicy.Kind.LAYOUT) {
+            return stop("semantic_layout_switch_candidate_invalid")
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        nativeBoundaryRefusal()?.let { return stop(it, unknown = false) }
+        val actionResult = kotlinx.coroutines.withContext(PreTouchBoundaryGuard(nativeBoundaryRefusal)) {
+            actionNative(input, original)
+        }
+        attempted = actionResult.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true
+        val unknown = actionResult.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true
+        val reason = actionResult.data["reason_code"]?.jsonPrimitive?.contentOrNull ?: "korean_layout_switch_unconfirmed"
+        if (!actionResult.success || !attempted || unknown) {
+            return stop(reason, unknown = unknown || attempted)
+        }
+        return OperationResult(
+            success = true,
+            summary = "Guarded autonomous semantic Korean layout switch confirmed.",
+            data = buildJsonObject {
+                put("confirmation_mode", "autonomous_debug_semantic_layout_switch")
+                put("external_visual_review_confirmed", false)
+                put("action_attempted", true)
+                put("layout_switch_attempted", true)
+                put("layout_switch_confirmed", true)
+                put("outcome_unknown", false)
+                put("input_method", "semantic_keyboard_layout_switch")
+                current?.let { put("observation_id", it.id) }
+            },
+        )
+    }
+
     private suspend fun visualKeySequenceInternal(
         input: JsonObject,
         expectedEpoch: Long? = null,
         autonomousProof: AutonomousKeyboardSequenceProof? = null,
         externalRecoveryBudget: SharedQaRecoveryBudget? = null,
         deadlineExpired: () -> Boolean = { false },
+        initialKeyInRecovery: Boolean = false,
+        onKeyCheckpoint: ((JsonObject) -> Unit)? = null,
     ): OperationResult {
         val autonomous = autonomousProof != null
         val externalVisualReviewConfirmed = !autonomous &&
@@ -657,8 +784,48 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         val innerRecoveryDecisions = mutableListOf<JsonObject>()
         val attemptFailureEvidence = mutableListOf<JsonObject>()
         var attemptFailureSeq = 0
+        val sequenceStartedNs = System.nanoTime()
+        var stepStartedNs = sequenceStartedNs
+        var firstErrorCode: String? = null
+        var lastErrorCode: String? = null
+        var lastObserveElapsedMs = 0L
+        var lastDispatchElapsedMs = 0L
+        var lastProofFresh = true
+        var lastProofNewId = true
+        var lastProofGenDelta = 0L
+        var activeRecheckFlag = false
         fun sanitizeReasonCode(value: String?): String =
             value?.takeIf { it.length in 1..80 && it.matches(Regex("[a-z0-9_]+")) } ?: "unavailable"
+        fun emitKeyCheckpoint(
+            stepState: PendingKeyStepState,
+            keyIdx: Int?,
+            event: String,
+            outcomeUnknown: Boolean = false,
+        ) {
+            val sink = onKeyCheckpoint ?: return
+            val nowNs = System.nanoTime()
+            sink(buildJsonObject {
+                put("event", sanitizeReasonCode(event))
+                put("last_confirmed_key", confirmed)
+                keyIdx?.let { put("pending_key_index", it) }
+                put("pending_step_state", stepState.code)
+                put("outcome_unknown", outcomeUnknown)
+                put("recovery_attempts", externalRecoveryBudget?.used ?: sharedRecoveryBudget?.used ?: 0)
+                put("recovery_elapsed_ms", externalRecoveryBudget?.elapsedMs() ?: 0L)
+                firstErrorCode?.let { put("first_error_code", it) }
+                lastErrorCode?.let { put("last_error_code", it) }
+                put("proof_fresh", lastProofFresh)
+                put("proof_new_id", lastProofNewId)
+                put("proof_generation_delta", lastProofGenDelta)
+                put("native_recheck", activeRecheckFlag || displayWindowRechecks > 0)
+                put("stage_timings_ms", buildJsonObject {
+                    put("sequence_elapsed_ms", ((nowNs - sequenceStartedNs) / 1_000_000L).coerceAtLeast(0L))
+                    put("step_elapsed_ms", ((nowNs - stepStartedNs) / 1_000_000L).coerceAtLeast(0L))
+                    put("last_observe_ms", lastObserveElapsedMs)
+                    put("last_dispatch_ms", lastDispatchElapsedMs)
+                })
+            })
+        }
         fun addBoundedPreservingEnds(list: MutableList<JsonObject>, item: JsonObject, limit: Int = 16) {
             if (list.size < limit) {
                 list.add(item)
@@ -676,6 +843,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         ) {
             attemptFailureSeq++
             val safeReason = sanitizeReasonCode(reasonCode)
+            if (firstErrorCode == null) firstErrorCode = safeReason
+            lastErrorCode = safeReason
             val failedGen = port.lastFailedDisplayCaptureGeneration()
             val planRefusal = port.debugDisplayPlanRefusal()
             val census = if (planRefusal == "display_unowned_window" && safeReason == "display_surface_unverified") {
@@ -907,6 +1076,10 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         }
         fun stop(reason: String, unknown: Boolean = false, observationReason: String? = null,
             visualSourceFailure: JsonObject? = null): OperationResult {
+            val safeStopReason = sanitizeReasonCode(observationReason ?: reason)
+            if (firstErrorCode == null) firstErrorCode = safeStopReason
+            lastErrorCode = safeStopReason
+            emitKeyCheckpoint(pendingStepState, pendingKeyIndex, "sequence_stopped", outcomeUnknown = unknown)
             VisualImageCache.remove(current?.frame?.visual?.id)
             current = null
             if (unknown) keyboardCheckpoint = null
@@ -1321,10 +1494,14 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         for ((index, step) in planned.withIndex()) {
             pendingStepState = PendingKeyStepState.NOT_DISPATCHED
             pendingKeyIndex = index + 1
-            var pendingKeyInRecovery = false
+            stepStartedNs = System.nanoTime()
+            // Preserve active external recovery state (e.g. QA recovered before dispatching key 1)
+            // through the native pre-touch boundary; clear naturally on key 2 after key 1 confirms.
+            var pendingKeyInRecovery = index == 0 && (initialKeyInRecovery || externalRecoveryBudget?.isEpisodeStarted() == true)
             var touchCrop = step.crop
             var followUpAttempt = 0
             var recheckOf: InvalidatedDisplayProof? = null
+            activeRecheckFlag = false
             while (true) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!sessionCurrent()) return stop("control_session_changed_observe_again", unknown = touched)
@@ -1344,11 +1521,12 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                             keyboardSequenceLabels = listOf(step.label),
                             onKeyboardPostCheckRefusal = { postCheck = it })
                     }
+                    lastObserveElapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
                     postCheck?.let { change ->
                         addBoundedPreservingEnds(postCheckRefusals, buildJsonObject {
                             put("key_index", index + 1)
                             put("read_attempt", followUpAttempt)
-                            put("read_elapsed_ms", ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L))
+                            put("read_elapsed_ms", lastObserveElapsedMs)
                             put("change", change)
                         })
                     }
@@ -1356,6 +1534,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                         val reason = (fresh.data["reason_code"] as? JsonPrimitive)?.contentOrNull
                             ?.takeIf { it.matches(Regex("[a-z][a-z0-9_]{0,79}")) }
                         recordAttemptFailure("follow_up_observe", index + 1, followUpAttempt, reason, postCheck, null)
+                        emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "observe_refused", outcomeUnknown = false)
                         // observe is read-only. Retry only the known post-capture tree race
                         // and share the request budget with pre-touch dispatch refusals.
                         // The next iteration still verifies the editor, value/caret, key
@@ -1410,8 +1589,15 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                                 val floorGen = maxOf(lastConfirmedDisplayGeneration, failedStartGen, recheckOf?.generation ?: -1L)
                                 invalidatedProofIds.add(lastConfirmedProofId)
                                 recheckOf = InvalidatedDisplayProof(lastConfirmedProofId, floorGen)
+                                activeRecheckFlag = true
+                            } else if (DisplayObservationRecoveryPolicy.isIsolatedCaptureTransientRefusal(reason)) {
+                                // Require a brand-new proof ID on retry while preserving any existing
+                                // monotonic recheckOf generation floor (never lowering/clearing it).
+                                invalidatedProofIds.add(lastConfirmedProofId)
+                                activeRecheckFlag = true
                             }
                             observationRetryReason = reason
+                            emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "observe_recovery_claimed", outcomeUnknown = false)
                             continue
                         }
                         return stopForClaimRejection("keyboard_sequence_new_image_unavailable", observationReason = reason)
@@ -1440,14 +1626,23 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                     return stop(consentReason, unknown = true)
                 }
                 if (deadlineExpired()) return stop("six_key_sequence_deadline_exceeded", unknown = touched)
-                recheckOf?.let {
-                    if (proof.id in invalidatedProofIds ||
-                        !DisplayObservationRecoveryPolicy.isFreshDisplayProof(it.id, it.generation, proof))
-                        return stop("keyboard_sequence_window_recheck_stale")
+                if (proof.id in invalidatedProofIds ||
+                    ((recheckOf != null || pendingKeyInRecovery) && proof.displayGeneration < lastConfirmedDisplayGeneration)) {
+                    lastProofFresh = false
+                    return stop("keyboard_sequence_window_recheck_stale")
                 }
+                recheckOf?.let {
+                    if (!DisplayObservationRecoveryPolicy.isFreshDisplayProof(it.id, it.generation, proof)) {
+                        lastProofFresh = false
+                        return stop("keyboard_sequence_window_recheck_stale")
+                    }
+                }
+                lastProofFresh = true
+                lastProofNewId = (index == 0 && !refresh) || proof.id != lastConfirmedProofId
+                lastProofGenDelta = proof.displayGeneration - lastConfirmedDisplayGeneration
                 if (active.frame.touchContext != original.frame.touchContext ||
                     !KeyboardEditorContinuity.sameFocusedEditor(lastVerified, active.verificationFrame,
-                        allowAnonymousResize = recheckOf == null) ||
+                        allowAnonymousResize = recheckOf == null && !pendingKeyInRecovery) ||
                     proof.scope != "keyboard" || proof.sourceDisplayId != firstProof.sourceDisplayId ||
                     proof.sourceImeWindowId != firstProof.sourceImeWindowId ||
                     proof.window != firstProof.window || proof.rotation != firstProof.rotation ||
@@ -1551,6 +1746,15 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 } else {
                     KeyboardWindowTrace(index + 1, followUpAttempt, reuseMaps)
                 }
+                // Durable crash-safe boundary BEFORE OS dispatch: if the process dies during
+                // native dispatch, disk state already records DISPATCHED_UNCONFIRMED (UNKNOWN, no replay).
+                emitKeyCheckpoint(
+                    PendingKeyStepState.DISPATCHED_UNCONFIRMED,
+                    index + 1,
+                    "pre_dispatch_boundary",
+                    outcomeUnknown = true,
+                )
+                val dispatchStartedNs = System.nanoTime()
                 val result = try {
                     kotlinx.coroutines.withContext(dispatchContext) {
                         actionNative(actionInput, active)
@@ -1560,6 +1764,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                     pendingStepState = PendingKeyStepState.DISPATCHED_UNCONFIRMED
                     throw t
                 }
+                lastDispatchElapsedMs = ((System.nanoTime() - dispatchStartedNs) / 1_000_000L).coerceAtLeast(0L)
                 val attempted = result.data["action_attempted"]?.jsonPrimitive?.booleanOrNull
                 val unknown = result.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull
                 val reason = result.data["reason_code"]?.jsonPrimitive?.content ?: "keyboard_input_unconfirmed"
@@ -1589,6 +1794,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 if (!result.success || result.data["app_result_verified"]?.jsonPrimitive?.booleanOrNull != true) {
                     recordAttemptFailure("native_action", index + 1, followUpAttempt, reason, null, sourceFailure)
                     if (attempted == false && unknown == false) {
+                        emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "pre_touch_refused", outcomeUnknown = false)
                         checkpoint(lastVerified)
                         val liveAuth = sessionCurrent() && sameImageConsent()
                         if (!liveAuth || reason == "control_session_changed_observe_again" || reason == "screen_share_revoked") {
@@ -1642,8 +1848,10 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                                 displayWindowRecheckKey = index + 1
                                 invalidatedProofIds.add(proof.id)
                                 recheckOf = InvalidatedDisplayProof(proof.id, failedGen)
+                                activeRecheckFlag = true
                                 usedFallback = true
                                 refresh = true
+                                emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "native_display_recovery", outcomeUnknown = false)
                                 continue
                             } else if (lastClaimRejection == RecoveryRejectionReason.AUTHORITY_REVOKED ||
                                 lastClaimRejection == RecoveryRejectionReason.DEADLINE_EXCEEDED) {
@@ -1655,6 +1863,26 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                                 pendingKeyInRecovery = true
                                 usedFallback = true
                                 refresh = true
+                                emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "native_post_check_recovery", outcomeUnknown = false)
+                                continue
+                            } else if (lastClaimRejection == RecoveryRejectionReason.AUTHORITY_REVOKED ||
+                                lastClaimRejection == RecoveryRejectionReason.DEADLINE_EXCEEDED) {
+                                return stopForClaimRejection(reason, visualSourceFailure = sourceFailure)
+                            }
+                        } else if (DisplayObservationRecoveryPolicy.isIsolatedCaptureTransientRefusal(reason) &&
+                            port.validatesAtNativeBoundary) {
+                            // Exact narrow allowlist for display_isolated_screenshot_timeout and
+                            // display_isolated_screenshot_throttled: require a fresh proof ID and
+                            // full recertification on ONLY the pending key while preserving any
+                            // active monotonic recheckOf generation floor.
+                            if (claimPreTouchRetry("native_pre_touch_isolated_capture", reason, authorityActive = true)) {
+                                pendingKeyInRecovery = true
+                                invalidatedProofIds.add(proof.id)
+                                activeRecheckFlag = true
+                                observationRetryReason = reason
+                                usedFallback = true
+                                refresh = true
+                                emitKeyCheckpoint(PendingKeyStepState.NOT_DISPATCHED, index + 1, "native_isolated_capture_recovery", outcomeUnknown = false)
                                 continue
                             } else if (lastClaimRejection == RecoveryRejectionReason.AUTHORITY_REVOKED ||
                                 lastClaimRejection == RecoveryRejectionReason.DEADLINE_EXCEEDED) {
@@ -1720,6 +1948,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 checkpoint(confirmedFrame)
                 confirmed++
                 pendingStepState = PendingKeyStepState.CONFIRMED
+                emitKeyCheckpoint(PendingKeyStepState.CONFIRMED, index + 1, "key_confirmed", outcomeUnknown = false)
                 if (autonomousProof != null) {
                     port.advanceAutonomousKeyboardStep(autonomousProof.nonce, index)
                 }
@@ -1746,6 +1975,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         // zero touch replay, never consumes pre-dispatch budget; fail-closed UNKNOWN if unprovable).
         pendingStepState = PendingKeyStepState.FINAL_READ
         pendingKeyIndex = null
+        emitKeyCheckpoint(PendingKeyStepState.FINAL_READ, null, "final_read_start", outcomeUnknown = false)
         if (deadlineExpired()) return stop("six_key_sequence_deadline_exceeded", unknown = true)
         var finalFrame = port.capture()
         var postReadRetries = 0

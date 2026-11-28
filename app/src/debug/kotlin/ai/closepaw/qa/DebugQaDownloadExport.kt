@@ -41,9 +41,26 @@ internal object DebugQaDownloadExport {
         }.apply()
     }
 
-    fun complete(context: Context, run: DebugQaApprovedRun, batchId: String): DebugQaExportOutcome =
+    fun complete(
+        context: Context,
+        run: DebugQaApprovedRun,
+        batchId: String,
+        canonicalBatch: JsonObject? = null,
+        lastRun: JsonObject? = null,
+    ): DebugQaExportOutcome =
         exportDebugQaResult(run.request.exportGrant, { grant(context) }) {
-            publish(context, batchId, checkNotNull(run.request.exportGrant))
+            publish(context, batchId, checkNotNull(run.request.exportGrant), canonicalBatch, lastRun)
+        }
+
+    fun completeFromCanonical(
+        context: Context,
+        batchId: String,
+        exportGrant: String?,
+        canonicalBatch: JsonObject,
+        lastRun: JsonObject? = null,
+    ): DebugQaExportOutcome =
+        exportDebugQaResult(exportGrant, { grant(context) }) {
+            publish(context, batchId, checkNotNull(exportGrant), canonicalBatch, lastRun)
         }
 
     fun completePreRun(context: Context, exportGrant: String?, batchId: String): DebugQaExportOutcome =
@@ -51,13 +68,20 @@ internal object DebugQaDownloadExport {
             publish(context, batchId, checkNotNull(exportGrant))
         }
 
-    private fun publish(context: Context, batchId: String, grant: String): Boolean {
+    private fun publish(
+        context: Context,
+        batchId: String,
+        grant: String,
+        canonicalBatch: JsonObject? = null,
+        lastRun: JsonObject? = null,
+    ): Boolean {
         check(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
         check(batchId.matches(Regex("[a-f0-9-]{36}")))
-        val batch = checkNotNull(DebugOneStopQa.batchResultById(context, batchId))
+        val batch = canonicalBatch ?: checkNotNull(DebugOneStopQa.batchResultById(context, batchId))
         check(batch["batch_id"]?.jsonPrimitive?.content == batchId)
         check(DebugQaLifecyclePolicy.isExportableTerminalState(batch["state"]?.jsonPrimitive?.content))
-        val last = DebugOneStopQa.lastResult(context)?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId }
+        val last = lastRun?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId }
+            ?: DebugOneStopQa.lastResult(context)?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId }
         val bytes = buildJsonObject {
             put("format", "debug_qa_redacted_v1")
             last?.let { put("last_run", it) }

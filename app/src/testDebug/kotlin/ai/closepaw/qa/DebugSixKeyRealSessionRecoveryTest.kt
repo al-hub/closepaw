@@ -1895,4 +1895,113 @@ class DebugSixKeyRealSessionRecoveryTest {
         assertEquals("control_authority_revoked", outRevOverElapsed.failure)
         assertTrue(outRevOverElapsed.progress.uncertain)
     }
+
+    @Test
+    fun qaSixKey_isolatedCaptureAllowlist_engineCheckpointsRedacted_andExternalRecoveryElapsedGate() = runBlocking {
+        // 1. Partial prefix allowlist accepts ONLY exact display_isolated_screenshot_timeout and display_isolated_screenshot_throttled
+        assertTrue(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("keyboard_sequence_new_image_unavailable", "display_isolated_screenshot_timeout"))
+        assertTrue(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("keyboard_sequence_new_image_unavailable", "display_isolated_screenshot_throttled"))
+        assertTrue(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("display_isolated_screenshot_timeout", null))
+        assertTrue(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("display_isolated_screenshot_throttled", null))
+        assertFalse(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("keyboard_sequence_new_image_unavailable", "display_isolated_screenshot_permission_denied"))
+        assertFalse(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("keyboard_sequence_new_image_unavailable", "display_isolated_keyboard_window_timestamp_unverified"))
+        assertFalse(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("display_surface_unverified", null))
+        assertFalse(DebugSixKeyExecution.mayVerifyPartialPrefixAfter("secure_window", null))
+
+        // 2. Real-time per-key engine checkpoint forwarding & strict redaction in DebugSixKeyExecution.runWithSeam
+        val f0 = hangulFrame("fp-chk-0")
+        val fFinal = hangulFrame("fp-chk-fin", text = "가 나 ", sel = 4)
+        val observedCheckpoints = mutableListOf<DebugSixKeyExecution.Progress>()
+        val frames = ArrayDeque(listOf(f0, fFinal))
+        val out = DebugSixKeyExecution.runWithSeam(
+            captureFrame = { frames.removeFirst() },
+            observeSequence = { DebugSixKeyExecution.ObservePacket(true, obsData("obs-c", "vis-c"), certifiedFrame = f0) },
+            certifyCandidate = { _, _, cand, _ ->
+                PixelCertificationOutcome(TapBounds(10, 10, 80, 80),
+                    if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
+            },
+            dispatchSequence = { _, _ -> error("must use checkpointed seam") },
+            dispatchSequenceWithCheckpoint = { _, _, emit ->
+                emit(buildJsonObject {
+                    put("event", "pre_dispatch_boundary")
+                    put("last_confirmed_key", 3)
+                    put("pending_key_index", 4)
+                    put("pending_step_state", "dispatched_unconfirmed")
+                    put("outcome_unknown", true)
+                    put("recovery_attempts", 1)
+                    put("recovery_elapsed_ms", 420L)
+                    put("first_error_code", "display_isolated_screenshot_timeout")
+                    put("last_error_code", "display_isolated_screenshot_timeout")
+                    put("proof_fresh", true)
+                    put("proof_new_id", true)
+                    put("proof_generation_delta", 1L)
+                    put("native_recheck", true)
+                    put("raw_secret_text", "MUST_BE_STRIPPED")
+                    put("proof_id", "RAW-ID-MUST-BE-STRIPPED")
+                    put("stage_timings_ms", buildJsonObject {
+                        put("sequence_elapsed_ms", 900L)
+                        put("step_elapsed_ms", 200L)
+                        put("last_observe_ms", 120L)
+                        put("last_dispatch_ms", 55L)
+                    })
+                })
+                emit(buildJsonObject {
+                    put("event", "key_confirmed")
+                    put("last_confirmed_key", 6)
+                    put("pending_key_index", 6)
+                    put("pending_step_state", "confirmed")
+                    put("outcome_unknown", false)
+                    put("recovery_attempts", 1)
+                    put("recovery_elapsed_ms", 420L)
+                })
+                DebugSixKeyExecution.SequencePacket(true, buildJsonObject {
+                    put("action_attempted", true); put("outcome_unknown", false)
+                    put("app_result_verified", true); put("completed_keys", 6)
+                })
+            },
+            sessionId = "s-chk", sessionEpoch = 1L, first = f0, allowed = { true },
+            checkpoint = { progress, _ -> observedCheckpoints += progress },
+        )
+        assertNull(out.failure)
+        assertEquals(2, out.engineCheckpoints.size)
+        val key4Prog = observedCheckpoints.first { it.stage == "key_4_dispatch" }
+        assertEquals(3, key4Prog.verified)
+        assertTrue(key4Prog.uncertain)
+        val key4Serialized = key4Prog.latestEngineCheckpoint.toString()
+        assertFalse(key4Serialized.contains("MUST_BE_STRIPPED"))
+        assertFalse(key4Serialized.contains("RAW-ID-MUST-BE-STRIPPED"))
+        assertTrue(key4Serialized.contains("display_isolated_screenshot_timeout"))
+
+        // 3. External recovery 15s window already expired before sequence_pre_dispatch -> ZERO dispatch!
+        var nowMs = 5_000L
+        val expiredBudget = SharedQaRecoveryBudget(maxAttempts = 3, maxElapsedMs = 15_000L, clockMs = { nowMs })
+        var obsCalls = 0
+        var dispatches = 0
+        val outExpired = DebugSixKeyExecution.runWithSeam(
+            captureFrame = { f0 },
+            observeSequence = {
+                obsCalls++
+                if (obsCalls == 1) {
+                    DebugSixKeyExecution.ObservePacket(false, buildJsonObject {
+                        put("reason_code", "display_isolated_screenshot_timeout")
+                    })
+                } else {
+                    nowMs += 15_001L // Recovery episode expires before key 1 dispatch!
+                    DebugSixKeyExecution.ObservePacket(true, obsData("obs-exp", "vis-exp"), certifiedFrame = f0)
+                }
+            },
+            certifyCandidate = { _, _, cand, _ ->
+                PixelCertificationOutcome(TapBounds(10, 10, 80, 80),
+                    if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
+            },
+            dispatchSequence = { _, _ -> dispatches++; error("must not dispatch past 15s recovery episode") },
+            sessionId = "s-ext-exp", sessionEpoch = 1L, first = f0, allowed = { true },
+            checkpoint = { _, _ -> },
+            clockMs = { nowMs },
+            recoveryBudget = expiredBudget,
+        )
+        assertEquals("keyboard_sequence_recovery_budget_exhausted", outExpired.failure)
+        assertEquals(0, dispatches)
+        assertEquals(1, expiredBudget.used)
+    }
 }

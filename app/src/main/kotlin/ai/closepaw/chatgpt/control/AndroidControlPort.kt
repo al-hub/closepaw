@@ -1381,6 +1381,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
             val eventEpoch = expectedEpoch
             val timing = currentCoroutineContext()[ControlTiming]
             val dispatchBoundaryRefusal = currentCoroutineContext()[AutonomousKeyboardDispatchContext]?.preTouchBoundaryRefusal
+                ?: currentCoroutineContext()[PreTouchBoundaryGuard]?.preTouchBoundaryRefusal
             val gestureId = timing?.nextId() ?: 0
             val step = currentCoroutineContext()[ControlTrace]?.step ?: 0
             return suspendCancellableCoroutine { continuation ->
@@ -1458,6 +1459,11 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
             collectKeyboardVisualParts = sequenceKeyMap) { fresh, native ->
             if (sessionFor(service).epoch != admittedEpoch)
                 return@withTree ControlEffect(false, false, "control_session_changed_observe_again")
+            if (action == "key") {
+                currentCoroutineContext()[PreTouchBoundaryGuard]?.preTouchBoundaryRefusal?.invoke()?.let {
+                    return@withTree ControlEffect(false, false, it)
+                }
+            }
             val failure = KeyboardVisualPostCheck.nativeSequenceRefusal(frame, fresh, action, sequenceKeyMap)
             if (failure != null) {
                 ControlDiagnostics.record("native_validation", failure, metrics = buildJsonObject {
@@ -1757,6 +1763,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                 } else rect
                 var preGestureSourceFailure: VisualSourceFailure? = null
                 val dispatchBoundaryRefusal = currentCoroutineContext()[AutonomousKeyboardDispatchContext]?.preTouchBoundaryRefusal
+                    ?: currentCoroutineContext()[PreTouchBoundaryGuard]?.preTouchBoundaryRefusal
                 val effect = tap(service, fresh, tapRect, fresh.keyboard.windowId, requireWholePatch = action == "visual_key") {
                     dispatchBoundaryRefusal?.invoke()?.let { return@tap it }
                     if (action == "visual_key" && service.remoteControlCovers(tapRect))

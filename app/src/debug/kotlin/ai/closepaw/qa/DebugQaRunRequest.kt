@@ -1,10 +1,19 @@
 package ai.closepaw.qa
 
 import ai.closepaw.chatgpt.control.ControlSession
+import ai.closepaw.chatgpt.control.DisplayObservationRecoveryPolicy
+import ai.closepaw.chatgpt.control.SharedQaRecoveryBudget
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 internal enum class DebugQaMode(val code: String, val label: String, val action: String) {
@@ -98,8 +107,222 @@ internal object DebugQaLifecyclePolicy {
             put("repetitions_requested", mode?.repetitions ?: 0)
             put("repetitions_completed", 0)
             put("runs", JsonArray(emptyList()))
+            put("timeout_budgets", DebugQaTimeoutBudgets.json())
             put("last_updated_epoch_ms", nowEpochMs)
         }
+    }
+}
+
+/**
+ * Explicit recording of every existing QA timeout/recovery budget without extending
+ * any timeout or introducing a new batch-level deadline.
+ */
+internal object DebugQaTimeoutBudgets {
+    const val PROJECTION_LEASE_MS = 12_000L
+    const val CHROME_FOREGROUND_MS = 60_000L
+    const val SIX_KEY_ROUND_MS = DebugSixKeyExecution.DEFAULT_TOTAL_SEQUENCE_DEADLINE_MS
+    const val RECOVERY_MAX_ATTEMPTS = DisplayObservationRecoveryPolicy.MAX_READ_ONLY_RECOVERIES
+    const val RECOVERY_WINDOW_MS = SharedQaRecoveryBudget.DEFAULT_RECOVERY_WINDOW_MS
+
+    fun json(): JsonObject = buildJsonObject {
+        put("projection_lease_ms", PROJECTION_LEASE_MS)
+        put("chrome_foreground_ms", CHROME_FOREGROUND_MS)
+        put("six_key_round_ms", SIX_KEY_ROUND_MS)
+        put("recovery_max_attempts", RECOVERY_MAX_ATTEMPTS)
+        put("recovery_window_ms", RECOVERY_WINDOW_MS)
+        put("batch_deadline_ms", JsonNull)
+    }
+}
+
+/**
+ * Strict redaction contract for per-key engine checkpoints persisted during
+ * six-key sequence execution. Never admits raw screen text, proof IDs, pixels,
+ * coordinates, URLs, or arbitrary error messages.
+ */
+internal object DebugQaEngineCheckpointPolicy {
+    fun sanitize(raw: JsonObject): JsonObject = buildJsonObject {
+        put("event", DebugQaLifecyclePolicy.safeCode(raw["event"]?.jsonPrimitive?.contentOrNull))
+        raw["last_confirmed_key"]?.jsonPrimitive?.intOrNull
+            ?.coerceIn(0, 6)
+            ?.let { put("last_confirmed_key", it) }
+        raw["pending_key_index"]?.jsonPrimitive?.intOrNull
+            ?.takeIf { it in 1..6 }
+            ?.let { put("pending_key_index", it) }
+        raw["pending_step_state"]?.jsonPrimitive?.contentOrNull?.let {
+            put("pending_step_state", DebugQaLifecyclePolicy.safeCode(it))
+        }
+        raw["outcome_unknown"]?.jsonPrimitive?.booleanOrNull?.let { put("outcome_unknown", it) }
+        raw["recovery_attempts"]?.jsonPrimitive?.intOrNull?.takeIf { it >= 0 }?.let {
+            put("recovery_attempts", it)
+        }
+        raw["recovery_elapsed_ms"]?.jsonPrimitive?.longOrNull?.takeIf { it >= 0L }?.let {
+            put("recovery_elapsed_ms", it)
+        }
+        raw["first_error_code"]?.jsonPrimitive?.contentOrNull?.let {
+            put("first_error_code", DebugQaLifecyclePolicy.safeCode(it))
+        }
+        raw["last_error_code"]?.jsonPrimitive?.contentOrNull?.let {
+            put("last_error_code", DebugQaLifecyclePolicy.safeCode(it))
+        }
+        raw["proof_fresh"]?.jsonPrimitive?.booleanOrNull?.let { put("proof_fresh", it) }
+        raw["proof_new_id"]?.jsonPrimitive?.booleanOrNull?.let { put("proof_new_id", it) }
+        raw["proof_generation_delta"]?.jsonPrimitive?.longOrNull?.let { put("proof_generation_delta", it) }
+        raw["native_recheck"]?.jsonPrimitive?.booleanOrNull?.let { put("native_recheck", it) }
+        (raw["stage_timings_ms"] as? JsonObject)?.let { timings ->
+            put("stage_timings_ms", buildJsonObject {
+                for (field in listOf("sequence_elapsed_ms", "step_elapsed_ms", "last_observe_ms", "last_dispatch_ms")) {
+                    timings[field]?.jsonPrimitive?.longOrNull?.takeIf { it >= 0L }?.let { put(field, it) }
+                }
+            })
+        }
+    }
+}
+
+internal enum class DebugQaStorageStatus { SAVED, FAILED, SKIPPED }
+
+/**
+ * Pure-JVM persistence/export separation coordinator.
+ *
+ * Guarantees:
+ * - An immutable linearized canonical run/batch outcome (e.g. PASS) is NEVER downgraded
+ *   or mutated when history, latest, live-state, or Downloads export storage fails.
+ * - History, latest, and export writes are independently fault-isolated and reported
+ *   under a separate `persistence` status object.
+ * - Storage-only recovery replays ONLY missing/failed storage/export writes from the
+ *   immutable canonical record with ZERO input execution and ZERO key replay.
+ */
+internal object DebugQaCanonicalPersistence {
+    internal data class RunResult(
+        val canonical: JsonObject,
+        val resultWithPersistence: JsonObject,
+        val historyStatus: DebugQaStorageStatus,
+        val latestStatus: DebugQaStorageStatus,
+        val liveStatus: DebugQaStorageStatus,
+    )
+
+    internal data class BatchResult(
+        val canonical: JsonObject,
+        val batchWithPersistence: JsonObject,
+        val historyStatus: DebugQaStorageStatus,
+        val latestStatus: DebugQaStorageStatus,
+        val exportStatus: String,
+    )
+
+    private fun withPersistenceBlock(base: JsonObject, persistence: JsonObject): JsonObject = buildJsonObject {
+        for ((k, v) in base) {
+            if (k != "persistence") put(k, v)
+        }
+        put("persistence", persistence)
+    }
+
+    fun persistRun(
+        canonical: JsonObject,
+        writeHistory: (JsonObject) -> Unit,
+        writeLatest: (JsonObject) -> Unit,
+        publishLive: () -> Unit = {},
+    ): RunResult {
+        val canonicalOutcome = canonical["outcome"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+        val historyStatus = if (runCatching { writeHistory(canonical) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val latestStatus = if (runCatching { writeLatest(canonical) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val liveStatus = if (runCatching { publishLive() }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val persistence = buildJsonObject {
+            put("canonical_outcome", canonicalOutcome)
+            put("history_status", historyStatus.name)
+            put("latest_status", latestStatus.name)
+            put("live_status", liveStatus.name)
+        }
+        return RunResult(
+            canonical = canonical,
+            resultWithPersistence = withPersistenceBlock(canonical, persistence),
+            historyStatus = historyStatus,
+            latestStatus = latestStatus,
+            liveStatus = liveStatus,
+        )
+    }
+
+    fun persistBatchAndExport(
+        canonicalBatch: JsonObject,
+        writeHistory: (JsonObject) -> Unit,
+        writeLatest: (JsonObject) -> Unit,
+        exportEnabled: Boolean,
+        exportBatch: (JsonObject) -> String,
+    ): BatchResult {
+        val canonicalState = canonicalBatch["state"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+        val historyStatus = if (runCatching { writeHistory(canonicalBatch) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val latestStatus = if (runCatching { writeLatest(canonicalBatch) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val exportStatus = if (!exportEnabled) {
+            "NOT_ENABLED"
+        } else {
+            runCatching { exportBatch(canonicalBatch) }.getOrDefault("FAILED")
+        }
+        val persistence = buildJsonObject {
+            put("canonical_state", canonicalState)
+            put("history_status", historyStatus.name)
+            put("latest_status", latestStatus.name)
+            put("export_status", exportStatus)
+        }
+        return BatchResult(
+            canonical = canonicalBatch,
+            batchWithPersistence = withPersistenceBlock(canonicalBatch, persistence),
+            historyStatus = historyStatus,
+            latestStatus = latestStatus,
+            exportStatus = exportStatus,
+        )
+    }
+
+    /**
+     * Storage-only recovery from an already-committed immutable canonical batch.
+     * Performs ZERO input execution and ZERO key replay.
+     */
+    fun recoverBatchStorageAndExport(
+        canonicalBatch: JsonObject,
+        recoverHistory: Boolean,
+        recoverLatest: Boolean,
+        recoverExport: Boolean,
+        writeHistory: (JsonObject) -> Unit,
+        writeLatest: (JsonObject) -> Unit,
+        exportBatch: (JsonObject) -> String,
+    ): BatchResult {
+        val canonicalState = canonicalBatch["state"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+        val historyStatus = if (!recoverHistory) {
+            DebugQaStorageStatus.SKIPPED
+        } else if (runCatching { writeHistory(canonicalBatch) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val latestStatus = if (!recoverLatest) {
+            DebugQaStorageStatus.SKIPPED
+        } else if (runCatching { writeLatest(canonicalBatch) }.isSuccess) {
+            DebugQaStorageStatus.SAVED
+        } else DebugQaStorageStatus.FAILED
+        val exportStatus = if (!recoverExport) {
+            "SKIPPED"
+        } else {
+            runCatching { exportBatch(canonicalBatch) }.getOrDefault("FAILED")
+        }
+        val persistence = buildJsonObject {
+            put("canonical_state", canonicalState)
+            put("history_status", historyStatus.name)
+            put("latest_status", latestStatus.name)
+            put("export_status", exportStatus)
+            put("storage_only_recovery", true)
+        }
+        return BatchResult(
+            canonical = canonicalBatch,
+            batchWithPersistence = withPersistenceBlock(canonicalBatch, persistence),
+            historyStatus = historyStatus,
+            latestStatus = latestStatus,
+            exportStatus = exportStatus,
+        )
     }
 }
 

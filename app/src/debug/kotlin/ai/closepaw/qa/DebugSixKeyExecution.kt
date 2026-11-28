@@ -54,6 +54,7 @@ internal object DebugSixKeyExecution {
 
     internal data class Progress(
         val verified: Int, val attempts: Int, val uncertain: Boolean, val stage: String,
+        val latestEngineCheckpoint: JsonObject? = null,
     )
 
     internal data class Outcome(
@@ -66,6 +67,7 @@ internal object DebugSixKeyExecution {
         val layoutSwitchAttempts: Int = 0,
         val layoutSwitchConfirmed: Boolean = false,
         val recoveryAttempts: Int = 0,
+        val engineCheckpoints: List<JsonObject> = emptyList(),
     )
 
     internal data class LayoutSwitchPacket(
@@ -246,6 +248,8 @@ internal object DebugSixKeyExecution {
      */
     private val safePartialPrefixObservationReasons = setOf(
         "display_window_changed_during_capture",
+        "display_isolated_screenshot_timeout",
+        "display_isolated_screenshot_throttled",
         "visual_post_screen_changed",
         "elapsed_budget",
     )
@@ -253,6 +257,8 @@ internal object DebugSixKeyExecution {
     private val safePartialPrefixSequenceReasons = setOf(
         "display_window_changed_during_capture",
         "display_window_changed_since_observation",
+        "display_isolated_screenshot_timeout",
+        "display_isolated_screenshot_throttled",
         "visual_post_screen_changed",
         "screen_changed",
         "keyboard_sequence_recovery_budget_exhausted",
@@ -342,6 +348,7 @@ internal object DebugSixKeyExecution {
         sessionCurrent: () -> Boolean = allowed,
         commitPass: () -> Boolean = { allowed() && sessionCurrent() },
         totalSequenceDeadlineMs: Long = DEFAULT_TOTAL_SEQUENCE_DEADLINE_MS,
+        dispatchSequenceWithCheckpoint: (suspend (JsonObject, AutonomousKeyboardSequenceProof, (JsonObject) -> Unit) -> SequencePacket)? = null,
     ): Outcome {
         require(totalSequenceDeadlineMs > 0L)
         val sequenceStartedAtMs = clockMs()
@@ -351,6 +358,8 @@ internal object DebugSixKeyExecution {
         var attempts = 0
         var uncertain = false
         var stage = "key_1_preflight"
+        var latestEngineCheckpoint: JsonObject? = null
+        val engineCheckpoints = mutableListOf<JsonObject>()
         var observationMs = 0L
         var extraReads = 0
         var afterFailure = "not_required"
@@ -362,12 +371,13 @@ internal object DebugSixKeyExecution {
         var layoutSwitchDispatchPending = false
         var sequenceDispatchPending = false
         val evidence = mutableListOf<JsonObject>()
-        fun progress() = Progress(verified, attempts, uncertain, stage)
+        fun progress() = Progress(verified, attempts, uncertain, stage, latestEngineCheckpoint)
         fun fail(reason: String) = Outcome(
             progress(), reason, evidence.toList(), observationMs,
             extraReads, afterFailure, followUpEvidence,
             initialLayoutCode, finalLayoutCode, layoutSwitchAttempts, layoutSwitchConfirmed,
             recoveryBudget.used,
+            engineCheckpoints.toList(),
         )
         fun hasDispatchedMutation(): Boolean =
             attempts > 0 || verified > 0 || layoutSwitchAttempts > 0 ||
@@ -660,6 +670,10 @@ internal object DebugSixKeyExecution {
                     if (isDeadlineExpired()) {
                         recordLayoutEvidence(switchCandidate.route.code, "six_key_sequence_deadline_exceeded")
                         return@withTimeoutOrNull failDeadline("layout_switch", afterDispatch = layoutSwitchAttempts > 0)
+                    }
+                    if (recoveryBudget.isEpisodeStarted() && !recoveryBudget.withinWindow()) {
+                        recordLayoutEvidence(switchCandidate.route.code, "recovery_episode_elapsed_budget")
+                        return@withTimeoutOrNull fail("recovery_episode_elapsed_budget")
                     }
                     checkpointAt("layout_readiness_switch_dispatch", "guarded_korean_layout_switch")
                     layoutSwitchDispatchPending = true
@@ -1029,6 +1043,28 @@ internal object DebugSixKeyExecution {
 
             if (!authorityActive()) return@withTimeoutOrNull revokeAndFail(markUncertain = hasDispatchedMutation())
             if (isDeadlineExpired()) return@withTimeoutOrNull failDeadline("sequence_pre_dispatch", afterDispatch = hasDispatchedMutation())
+            if (recoveryBudget.isEpisodeStarted() && !recoveryBudget.withinWindow()) {
+                val elapsed = recoveryBudget.elapsedMs()
+                recordRecoveryDecision(
+                    phase = "sequence_pre_dispatch",
+                    refusalReason = "recovery_episode_elapsed_budget",
+                    decision = RecoveryDecision(
+                        allowed = false,
+                        rejectionReason = ai.closepaw.chatgpt.control.RecoveryRejectionReason.ELAPSED_BUDGET,
+                        used = recoveryBudget.used,
+                        maxAttempts = recoveryBudget.maxAttempts,
+                        elapsedMs = elapsed,
+                        maxElapsedMs = recoveryBudget.maxElapsedMs,
+                        withinWindow = false,
+                        authorityActive = true,
+                        runElapsedMs = recoveryBudget.totalElapsedMs(),
+                        episodeStarted = true,
+                    ),
+                    actionAttempted = false,
+                    outcomeUnknown = false,
+                )
+                return@withTimeoutOrNull fail("keyboard_sequence_recovery_budget_exhausted")
+            }
             val proofSteps = mutableListOf<AutonomousCertifiedKeyStep>()
             val steps = JsonArray(DebugOneStopQa.SixKey.labels.map { label ->
                 val (candidate, check) = certifiedStepsByLabel[label]
@@ -1057,18 +1093,50 @@ internal object DebugSixKeyExecution {
             )
             checkpointAt("key_1_dispatch", "guarded_visual_key_sequence")
             sequenceDispatchPending = true
-            val sequenceResult = dispatchSequence(
-                buildJsonObject {
-                    put("session_id", sessionId)
-                    put("observation_id", observationId)
-                    put("visual_id", visualId)
-                    put("visual_target_confirmed", false)
-                    put("text", DebugOneStopQa.SixKey.expected(6))
-                    put("reuse_key_map", false)
-                    put("steps", steps)
-                },
-                autonomousProof,
-            )
+            val onEngineCheckpoint: (JsonObject) -> Unit = { raw ->
+                val safe = DebugQaEngineCheckpointPolicy.sanitize(raw)
+                latestEngineCheckpoint = safe
+                if (engineCheckpoints.size < 16) engineCheckpoints += safe else engineCheckpoints[15] = safe
+                val confirmedNow = safe["last_confirmed_key"]?.jsonPrimitive?.intOrNull
+                    ?.coerceIn(0, DebugOneStopQa.SixKey.labels.size) ?: verified
+                val keyIdx = safe["pending_key_index"]?.jsonPrimitive?.intOrNull
+                    ?.takeIf { it in 1..DebugOneStopQa.SixKey.labels.size }
+                val stepState = safe["pending_step_state"]?.jsonPrimitive?.contentOrNull
+                val stepUnknown = safe["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true
+                verified = confirmedNow
+                if (stepState == PendingKeyStepState.DISPATCHED_UNCONFIRMED.code && keyIdx != null) {
+                    attempts = maxOf(attempts, keyIdx)
+                } else {
+                    attempts = maxOf(attempts, confirmedNow)
+                }
+                uncertain = stepUnknown
+                stage = when (stepState) {
+                    PendingKeyStepState.FINAL_READ.code -> "six_key_final"
+                    PendingKeyStepState.DISPATCHED_UNCONFIRMED.code ->
+                        keyIdx?.let { "key_${it}_dispatch" } ?: stage
+                    PendingKeyStepState.NOT_DISPATCHED.code ->
+                        keyIdx?.let { "key_${it}_preflight" } ?: stage
+                    PendingKeyStepState.CONFIRMED.code ->
+                        if (confirmedNow >= DebugOneStopQa.SixKey.labels.size) "six_key_final"
+                        else keyIdx?.let { "key_${it}_confirmed" } ?: stage
+                    else -> stage
+                }
+                checkpoint(progress(), "engine_key_checkpoint")
+            }
+            val payload = buildJsonObject {
+                put("session_id", sessionId)
+                put("observation_id", observationId)
+                put("visual_id", visualId)
+                put("visual_target_confirmed", false)
+                put("text", DebugOneStopQa.SixKey.expected(6))
+                put("reuse_key_map", false)
+                put("steps", steps)
+            }
+            val sequenceResult = if (dispatchSequenceWithCheckpoint != null) {
+                dispatchSequenceWithCheckpoint(payload, autonomousProof, onEngineCheckpoint)
+            } else {
+                dispatchSequence(payload, autonomousProof)
+            }
 
             val attempted = sequenceResult.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true
             val unknown = sequenceResult.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true
@@ -1321,6 +1389,7 @@ internal object DebugSixKeyExecution {
             progress(), null, evidence.toList(), observationMs, extraReads, afterFailure, followUpEvidence,
             initialLayoutCode, finalLayoutCode, layoutSwitchAttempts, layoutSwitchConfirmed,
             recoveryBudget.used,
+            engineCheckpoints.toList(),
         )
         } ?: failDeadline(
             phase = stage,
@@ -1382,13 +1451,18 @@ internal object DebugSixKeyExecution {
                     requiredNativeLabels = requiredNativeLabels,
                 )
             },
-            dispatchSequence = { payload, autonomousProof ->
+            dispatchSequence = { _, _ ->
+                SequencePacket(false, buildJsonObject { put("reason_code", "dispatch_with_checkpoint_required") })
+            },
+            dispatchSequenceWithCheckpoint = { payload, autonomousProof, onCheckpoint ->
                 port.resetDebugCaptureEvidence()
                 val res = control.visualKeySequenceAutonomous(
                     payload,
                     autonomousProof,
                     recoveryBudget = sharedBudget,
                     deadlineExpired = deadlineExpired,
+                    initialKeyInRecovery = sharedBudget.isEpisodeStarted(),
+                    onKeyCheckpoint = onCheckpoint,
                 )
                 val sourceFailure = res.data["visual_source_failure"] as? JsonObject
                 val windowChanges = if (res.success) null else {
@@ -1511,6 +1585,10 @@ internal object DebugSixKeyExecution {
                                         put("node_id", nodeId)
                                     },
                                     proof,
+                                    expectedEpoch = anchorToken.epoch,
+                                    recoveryBudget = sharedBudget,
+                                    deadlineExpired = deadlineExpired,
+                                    inRecovery = sharedBudget.isEpisodeStarted(),
                                 )
                                 val sourceFailure = res.data["visual_source_failure"] as? JsonObject
                                 val reason = res.data["reason_code"]?.jsonPrimitive?.contentOrNull
@@ -1555,12 +1633,18 @@ internal object DebugSixKeyExecution {
                                     ?: "korean_layout_switch_observation_unverified",
                             )
                         } else {
-                            val res = control.action(buildJsonObject {
-                                put("action", "key")
-                                put("session_id", session.id)
-                                put("observation_id", obsId)
-                                put("node_id", nodeId)
-                            })
+                            val res = control.semanticKoreanLayoutSwitchAutonomous(
+                                buildJsonObject {
+                                    put("action", "key")
+                                    put("session_id", session.id)
+                                    put("observation_id", obsId)
+                                    put("node_id", nodeId)
+                                },
+                                expectedEpoch = anchorToken.epoch,
+                                recoveryBudget = sharedBudget,
+                                deadlineExpired = deadlineExpired,
+                                inRecovery = sharedBudget.isEpisodeStarted(),
+                            )
                             LayoutSwitchPacket(
                                 success = res.success,
                                 attempted = res.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true,
