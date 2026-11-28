@@ -2233,4 +2233,189 @@ class DebugSixKeyRealSessionRecoveryTest {
         assertNull(secPrep.frame)
         assertEquals(0, secPrep.chromeRecoveryReads)
     }
+
+    @Test
+    fun r3_sharedExactReadbackVerifierWiredToMandatoryCheckpoints_andChromePopupConfigRevisionGuard() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("closepaw-r3-qa-seam").toFile()
+        try {
+            val fLatin = latinFrame("fp-r3-latin")
+            val fHangul = hangulFrame("fp-r3-hangul")
+            val fFinal = hangulFrame("fp-r3-final", text = "가 나 ", sel = 4)
+
+            fun buildRunSnapshot(p: DebugSixKeyExecution.Progress, reason: String): JsonObject = buildJsonObject {
+                put("run_id", "33333333-4444-5555-6666-777777777777")
+                put("source_commit", "deadbeef")
+                put("outcome", "IN_PROGRESS")
+                put("reason", reason)
+                put("stage", p.stage)
+                put("outcome_unknown", p.uncertain)
+                put("actual_keys_dispatched", p.attempts)
+                put("verified_keys", p.verified)
+                put("possible_dispatch_in_flight", p.possibleDispatchKey != null)
+                p.possibleDispatchKey?.let { put("possible_dispatch_key", it) }
+                p.knownUnconfirmedSubmissionKey?.let { put("known_unconfirmed_submission_key", it) }
+                p.latestEngineCheckpoint?.let { put("latest_engine_checkpoint", it) }
+            }
+
+            // 1. Shared verifier wired to Key 4 mandatory pre-dispatch checkpoint: corrupt same-stage readback -> ZERO Key 4 OS dispatch!
+            val key4File = java.io.File(tempDir, "k4-checkpoint.json")
+            var k4OsDispatched = 0
+            val fPrefix3 = hangulFrame("fp-r3-prefix3", text = "가 ", sel = 2)
+            val framesK4 = ArrayDeque(listOf(fHangul, fPrefix3))
+            val outK4Corrupt = DebugSixKeyExecution.runWithSeam(
+                captureFrame = { framesK4.removeFirst() },
+                observeSequence = { DebugSixKeyExecution.ObservePacket(true, obsData("obs-r3k4", "vis-r3k4"), certifiedFrame = fHangul) },
+                certifyCandidate = { _, _, cand, _ ->
+                    PixelCertificationOutcome(TapBounds(10, 10, 80, 80),
+                        if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
+                },
+                dispatchSequence = { _, _ -> error("must use checkpointed seam") },
+                dispatchSequenceWithCheckpoint = { _, _, _, emit ->
+                    val saved = emit(buildJsonObject {
+                        put("event", "pre_dispatch_boundary")
+                        put("last_confirmed_key", 3)
+                        put("pending_key_index", 4)
+                        put("pending_step_state", "dispatched_unconfirmed")
+                        put("outcome_unknown", true)
+                        put("known_submitted", false)
+                    })
+                    if (!saved) {
+                        DebugSixKeyExecution.SequencePacket(false, buildJsonObject {
+                            put("reason_code", "pre_dispatch_checkpoint_write_failed")
+                            put("action_attempted", false); put("outcome_unknown", false)
+                            put("app_result_verified", false); put("completed_keys", 3)
+                            put("pending_step_state", "not_dispatched"); put("pending_key_index", 4)
+                        })
+                    } else {
+                        k4OsDispatched++
+                        error("must NOT dispatch Key 4 after corrupt readback")
+                    }
+                },
+                sessionId = "s-r3k4", sessionEpoch = 1L, first = fHangul, allowed = { true },
+                checkpoint = { _, _ -> },
+                durableCheckpoint = { p, reason ->
+                    val intended = buildRunSnapshot(p, reason)
+                    val written = if (p.stage == "key_4_dispatch") {
+                        // Same stage & possible_dispatch_in_flight=true, but stale possible_dispatch_key=1!
+                        JsonObject(intended.toMutableMap().apply {
+                            put("possible_dispatch_key", JsonPrimitive(1))
+                        })
+                    } else intended
+                    key4File.writeText(written.toString(), Charsets.UTF_8)
+                    DebugQaCanonicalPersistence.verifyRunSnapshotFile(key4File, intended)
+                },
+            )
+            assertEquals("pre_dispatch_checkpoint_write_failed", outK4Corrupt.failure)
+            assertEquals("Corrupt same-stage readback must block Key 4 BEFORE OS submission", 0, k4OsDispatched)
+            assertFalse(outK4Corrupt.progress.uncertain)
+            assertNull(outK4Corrupt.progress.possibleDispatchKey)
+
+            // 2. Shared verifier wired to layout-switch pre-dispatch checkpoint: stale outcome_unknown=false -> ZERO switch dispatch!
+            val layoutFile = java.io.File(tempDir, "layout-checkpoint.json")
+            var layoutSwitchDispatches = 0
+            val outLayoutCorrupt = DebugSixKeyExecution.runWithSeam(
+                captureFrame = { fLatin },
+                observeSequence = { error("not reached") },
+                certifyCandidate = { _, _, _, _ -> error("not reached") },
+                dispatchSequence = { _, _ -> error("not reached") },
+                switchToKoreanLayoutWithRecovery = { _, _, _, _ -> layoutSwitchDispatches++; error("must NOT dispatch switch") },
+                sessionId = "s-r3sw", sessionEpoch = 1L, first = fLatin, allowed = { true },
+                checkpoint = { _, _ -> },
+                durableCheckpoint = { p, reason ->
+                    val intended = buildRunSnapshot(p, reason)
+                    val written = if (p.stage == "layout_readiness_switch_dispatch") {
+                        JsonObject(intended.toMutableMap().apply { put("outcome_unknown", JsonPrimitive(false)) })
+                    } else intended
+                    layoutFile.writeText(written.toString(), Charsets.UTF_8)
+                    DebugQaCanonicalPersistence.verifyRunSnapshotFile(layoutFile, intended)
+                },
+            )
+            assertEquals("pre_dispatch_checkpoint_write_failed", outLayoutCorrupt.failure)
+            assertEquals(0, layoutSwitchDispatches)
+            assertFalse(outLayoutCorrupt.progress.uncertain)
+
+            // 3. Chrome popup resample: distinct legitimate Chrome popup windowId with SAME configurationRevision -> PASS;
+            //    CHANGED configurationRevision -> FAIL CLOSED with ZERO New tab dispatch and ZERO menu replay!
+            val menuNode = ControlNode(
+                id = 60, text = "", description = "More options", resourceId = "com.android.chrome:id/menu_button",
+                clickable = true, enabled = true, bounds = "950 80 1060 180", className = "android.widget.ImageButton",
+                sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val tabsBeforeNode = ControlNode(
+                id = 59, text = "", description = "1 open tab", resourceId = "com.android.chrome:id/tab_switcher_button",
+                clickable = true, enabled = true, bounds = "820 80 940 180", className = "android.widget.ImageButton",
+                sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val tabsAfterNode = tabsBeforeNode.copy(description = "2 open tabs")
+            val popupNewTabNode = ControlNode(
+                id = 61, text = "New tab", description = "", resourceId = "com.android.chrome:id/menu_item_text",
+                clickable = true, enabled = true, bounds = "600 200 1020 300", className = "android.widget.TextView",
+                sourceWindowId = 11, sourcePackage = "com.android.chrome", // Distinct Chrome PopupWindow ID!
+            )
+            val blankOmniboxNode = ControlNode(
+                id = 62, text = "", description = "", resourceId = "com.android.chrome:id/url_bar",
+                clickable = true, editable = true, enabled = true, focusable = true, focused = true, empty = true,
+                selectionStart = 0, selectionEnd = 0, bounds = "100 100 900 200", className = "android.widget.EditText",
+                sourceWindowId = 10, sourcePackage = "com.android.chrome", nativeEditorId = "chrome-url-r3",
+            )
+            val startFrame = ControlFrame(
+                packageName = "com.android.chrome", windowId = 10, fingerprint = "fp-r3-start",
+                nodes = listOf(tabsBeforeNode, menuNode), foregroundWindowId = 10, touchContext = "tc-r3",
+                configurationRevision = 7L,
+            )
+            val popupSameRevDistinctWin = ControlFrame(
+                packageName = "com.android.chrome", windowId = 11, fingerprint = "fp-r3-popup-ok",
+                nodes = listOf(popupNewTabNode), foregroundWindowId = 11, touchContext = "tc-r3",
+                configurationRevision = 7L,
+            )
+            val newTabReady = ControlFrame(
+                packageName = "com.android.chrome", windowId = 10, fingerprint = "fp-r3-newtab",
+                nodes = listOf(tabsAfterNode, blankOmniboxNode), foregroundWindowId = 10, touchContext = "tc-r3",
+                configurationRevision = 7L,
+                keyboard = ControlKeyboard(20, "com.samsung.android.honeyboard", "com.samsung.android.honeyboard/.service.HoneyBoardService", true, true),
+                inputTargetId = 62,
+                inputTarget = blankOmniboxNode,
+            )
+            val okQueue = ArrayDeque(listOf(startFrame, startFrame.copy(reason = "screen_changed"), popupSameRevDistinctWin, newTabReady))
+            var okMenuClicks = 0
+            var okNewTabClicks = 0
+            val okPrep = DebugOneStopQa.prepareChromeEditorWithSeam(
+                capture = { if (okQueue.size > 1) okQueue.removeFirst() else okQueue.first() },
+                inspectWindow = { DebugOneStopQa.ChromeWindowFacts(true, true, true, true, true, true, true, false) },
+                clickNode = { _, _, phase ->
+                    if (phase == "chrome_menu_dispatch") okMenuClicks++
+                    if (phase == "chrome_new_tab_dispatch") okNewTabClicks++
+                    DebugOneStopQa.ChromeActionOutcome(confirmed = true, attempted = true, unknown = false)
+                },
+                dispatchBack = { _, _ -> error("not reached") },
+                allowed = { true }, diagnosticOnly = false, onPhase = {}, pause = {},
+            )
+            assertNotNull("Distinct popup windowId with matching configurationRevision must succeed: ${okPrep.failure}", okPrep.frame)
+            assertEquals(1, okMenuClicks)
+            assertEquals(1, okNewTabClicks)
+
+            // Changed configurationRevision (8L != 7L) on resampled popup -> MUST FAIL CLOSED with ZERO New tab dispatch!
+            val popupChangedRev = popupSameRevDistinctWin.copy(fingerprint = "fp-r3-popup-cfg", configurationRevision = 8L)
+            val cfgQueue = ArrayDeque(listOf(startFrame, startFrame.copy(reason = "screen_changed"), popupChangedRev))
+            var cfgMenuClicks = 0
+            var cfgNewTabClicks = 0
+            val cfgPrep = DebugOneStopQa.prepareChromeEditorWithSeam(
+                capture = { cfgQueue.removeFirst() },
+                inspectWindow = { DebugOneStopQa.ChromeWindowFacts(true, true, true, true, true, true, true, false) },
+                clickNode = { _, _, phase ->
+                    if (phase == "chrome_menu_dispatch") cfgMenuClicks++
+                    if (phase == "chrome_new_tab_dispatch") cfgNewTabClicks++
+                    DebugOneStopQa.ChromeActionOutcome(confirmed = true, attempted = true, unknown = false)
+                },
+                dispatchBack = { _, _ -> error("not reached") },
+                allowed = { true }, diagnosticOnly = false, onPhase = {}, pause = {},
+            )
+            assertNull(cfgPrep.frame)
+            assertEquals("chrome_popup_configuration_changed", cfgPrep.failure)
+            assertEquals("Must NOT replay menu click", 1, cfgMenuClicks)
+            assertEquals("Must NOT dispatch New tab when configurationRevision changed", 0, cfgNewTabClicks)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

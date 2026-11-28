@@ -3,7 +3,9 @@ package ai.closepaw.qa
 import ai.closepaw.chatgpt.control.ControlSession
 import ai.closepaw.chatgpt.control.DisplayObservationRecoveryPolicy
 import ai.closepaw.chatgpt.control.SharedQaRecoveryBudget
+import java.io.File
 import java.util.UUID
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -12,6 +14,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -267,6 +270,49 @@ internal object DebugQaCanonicalPersistence {
         }
         put("persistence", persistence)
     }
+
+    val REQUIRED_RUN_IDENTITY_FIELDS = setOf("run_id", "source_commit", "outcome", "stage")
+    val REQUIRED_BATCH_IDENTITY_FIELDS = setOf("batch_id", "source_commit", "state", "reason")
+
+    /**
+     * Exact structural readback verification against the intended immutable snapshot:
+     * - Rejects null/missing/corrupt objects and missing or blank required identity fields.
+     * - Requires full parsed [JsonObject] structural equality (exact key set, values including
+     *   explicit [JsonNull], and recursive nested objects/arrays such as `latest_engine_checkpoint`,
+     *   `outcome_unknown`, `actual_keys_dispatched`, `possible_dispatch_key`, etc.).
+     */
+    fun verifyParsedSnapshot(
+        readBack: JsonObject?,
+        expected: JsonObject,
+        requiredIdentityFields: Set<String>,
+    ): Boolean {
+        if (readBack == null) return false
+        for (field in requiredIdentityFields) {
+            val expectedValue = (expected[field] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            val actualValue = (readBack[field] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            if (expectedValue.isNullOrBlank() || actualValue != expectedValue) return false
+        }
+        return readBack == expected
+    }
+
+    fun verifyJsonFileOnDisk(
+        file: File,
+        expected: JsonObject,
+        requiredIdentityFields: Set<String>,
+        maxBytes: Long = DebugQaLifecyclePolicy.MAX_BATCH_FILE_BYTES,
+    ): Boolean {
+        if (!file.isFile || file.length() !in 1L..maxBytes) return false
+        val readBack = runCatching {
+            Json.parseToJsonElement(file.readText(Charsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return false
+        return verifyParsedSnapshot(readBack, expected, requiredIdentityFields)
+    }
+
+    fun verifyRunSnapshotFile(file: File, expected: JsonObject): Boolean =
+        verifyJsonFileOnDisk(file, expected, REQUIRED_RUN_IDENTITY_FIELDS)
+
+    fun verifyBatchSnapshotFile(file: File, expected: JsonObject): Boolean =
+        verifyJsonFileOnDisk(file, expected, REQUIRED_BATCH_IDENTITY_FIELDS)
 
     private fun writeAndVerify(
         snapshot: JsonObject,

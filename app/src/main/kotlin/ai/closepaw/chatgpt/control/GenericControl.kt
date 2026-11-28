@@ -34,6 +34,9 @@ internal object VisualActionPolicy {
         }
         return target
     }
+    fun maxProofAgeMs(proof: VisualTargetProof): Long =
+        if (proof.scope == "keyboard" || proof.image.source == ai.closepaw.model.ScreenImageSource.MEDIA_PROJECTION) 10_000L
+        else 60_000L
     fun pathAllowed(proof: VisualTargetProof, start: TapBounds, end: TapBounds?): Boolean {
         if (proof.scope!="display" || end==null) return true
         // A conservative rectangle enclosing the gesture must contain no masked
@@ -2106,7 +2109,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 targetNode != null && dispatchCtx.imageOnly == targetNode.keyboardImageCandidate &&
                 expectedLabelMatches
             if (input["visual_id"]?.jsonPrimitive?.content != proof.id || !(externalConfirmed || autonomousConfirmed) ||
-                now() - proof.at !in 0L..60_000L) return failure("visual_proof_invalid_or_expired")
+                now() - proof.at !in 0L..VisualActionPolicy.maxProofAgeMs(proof)) return failure("visual_proof_invalid_or_expired")
         }
         val id = input["node_id"]?.jsonPrimitive?.intOrNull
         val node = frame.nodes.singleOrNull { it.id == id }

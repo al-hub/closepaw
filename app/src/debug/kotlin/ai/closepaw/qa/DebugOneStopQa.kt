@@ -787,6 +787,9 @@ internal object DebugOneStopQa {
         }
         nativeRefusal = popup.reason
         if (!allowed()) return result(failure = "control_authority_revoked")
+        if (popup.reason == null && popup.configurationRevision != beforeNavigation.configurationRevision) {
+            return result(failure = "chrome_popup_configuration_changed")
+        }
         val newTabCommand = chromeNewTabMenuItem(popup)
             ?: return result(failure = "verified_new_tab_menu_unavailable")
         if (!runClick(popup, newTabCommand, "chrome_new_tab_dispatch"))
@@ -1036,24 +1039,11 @@ internal object DebugOneStopQa {
         return runCatching { Json.parseToJsonElement(file.readText()).jsonObject }.getOrNull()
     }
 
-    private fun verifyBatchFileOnDisk(file: File, expected: JsonObject): Boolean {
-        val readBack = readBatchJson(file) ?: return false
-        return readBack["batch_id"]?.jsonPrimitive?.contentOrNull == expected["batch_id"]?.jsonPrimitive?.contentOrNull &&
-            readBack["source_commit"]?.jsonPrimitive?.contentOrNull == expected["source_commit"]?.jsonPrimitive?.contentOrNull &&
-            readBack["state"]?.jsonPrimitive?.contentOrNull == expected["state"]?.jsonPrimitive?.contentOrNull &&
-            readBack["reason"]?.jsonPrimitive?.contentOrNull == expected["reason"]?.jsonPrimitive?.contentOrNull
-    }
+    private fun verifyBatchFileOnDisk(file: File, expected: JsonObject): Boolean =
+        DebugQaCanonicalPersistence.verifyBatchSnapshotFile(file, expected)
 
-    private fun verifyRunFileOnDisk(file: File, expected: JsonObject): Boolean {
-        if (!file.isFile || file.length() !in 1L..DebugQaLifecyclePolicy.MAX_BATCH_FILE_BYTES) return false
-        val readBack = runCatching { Json.parseToJsonElement(file.readText()).jsonObject }.getOrNull() ?: return false
-        return readBack["run_id"]?.jsonPrimitive?.contentOrNull == expected["run_id"]?.jsonPrimitive?.contentOrNull &&
-            readBack["source_commit"]?.jsonPrimitive?.contentOrNull == expected["source_commit"]?.jsonPrimitive?.contentOrNull &&
-            readBack["outcome"]?.jsonPrimitive?.contentOrNull == expected["outcome"]?.jsonPrimitive?.contentOrNull &&
-            readBack["stage"]?.jsonPrimitive?.contentOrNull == expected["stage"]?.jsonPrimitive?.contentOrNull &&
-            readBack["possible_dispatch_in_flight"]?.jsonPrimitive?.booleanOrNull ==
-            expected["possible_dispatch_in_flight"]?.jsonPrimitive?.booleanOrNull
-    }
+    private fun verifyRunFileOnDisk(file: File, expected: JsonObject): Boolean =
+        DebugQaCanonicalPersistence.verifyRunSnapshotFile(file, expected)
 
     internal fun resolveCanonicalBatchById(
         context: Context,
@@ -1662,11 +1652,15 @@ internal object DebugOneStopQa {
                 ctx.qaState = "DIAGNOSTICS_COMPLETE"
                 ctx.recordStep("structure_diagnostic", "PASS", "structural_key_evidence_captured_without_input")
                 val canonicalDiagnostic = ctx.result("DIAGNOSTIC_COMPLETE", "structural_key_evidence_captured_without_input")
+                val diagHistoryFile = File(ctx.context.filesDir, "debug-qa/history/${ctx.runId}.json")
+                val diagLatestFile = reportFile(ctx.context)
                 return DebugQaCanonicalPersistence.persistRun(
                     canonical = canonicalDiagnostic,
                     writeHistory = { snapshot -> writeRunHistory(ctx.context, snapshot) },
-                    writeLatest = { snapshot -> atomicWrite(reportFile(ctx.context), snapshot) },
+                    writeLatest = { snapshot -> atomicWrite(diagLatestFile, snapshot) },
                     publishLive = { ctx.publishLive() },
+                    verifyHistory = { expected -> verifyRunFileOnDisk(diagHistoryFile, expected) },
+                    verifyLatest = { expected -> verifyRunFileOnDisk(diagLatestFile, expected) },
                 ).resultWithPersistence
             }
             if (ctx.firstFailureCode == null) ctx.firstFailureCode = reason

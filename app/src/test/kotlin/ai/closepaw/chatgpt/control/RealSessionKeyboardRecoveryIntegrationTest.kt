@@ -2754,4 +2754,105 @@ class RealSessionKeyboardRecoveryIntegrationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun r3_keyboardProofTtl10000msInclusiveAtActionNative_delayedCheckpoint10000Allowed_10001RefusedNoRefresh() = runBlocking {
+        ai.closepaw.security.ImageRevocationAuthority.grantConsent()
+        val seqLabels = listOf("ㄱ", "ㅏ", "ㄴ", "Space")
+        val sixLabels = listOf("ㄱ", "ㅏ", "Space", "ㄴ", "ㅏ", "Space")
+
+        suspend fun runDelayedCheckpointCase(delayInsideKey1CheckpointMs: Long): Triple<OperationResult, List<String>, Int> {
+            val session = ControlSession().apply { assertTrue(start()) }
+            var nowMs = 50_000L
+            var editorText = ""
+            val dispatched = mutableListOf<String>()
+            val ledger = AutonomousSequenceLedger()
+            var proofSeq = 0
+            var visualCaptures = 0
+
+            val port = object : ControlPort {
+                override val validatesAtNativeBoundary: Boolean = true
+                override val allowsAutonomousDebugKeyboardProof: Boolean = true
+                override fun session(): ControlSession = session
+                override fun beginAutonomousKeyboardSequence(sequenceNonce: String, sessionId: String, epoch: Long, totalSteps: Int) =
+                    ledger.begin(sequenceNonce, sessionId, epoch, totalSteps)
+                override fun advanceAutonomousKeyboardStep(sequenceNonce: String, completedStepIndex: Int) =
+                    ledger.advance(sequenceNonce, completedStepIndex)
+                override fun endAutonomousKeyboardSequence(sequenceNonce: String) =
+                    ledger.end(sequenceNonce)
+                override suspend fun capture(): ControlFrame = frame(hangulNodes(), ed = editor(text = editorText))
+                override suspend fun visualKeyboard(frame: ControlFrame): VisualTargetProof {
+                    visualCaptures++
+                    return makeProof(id = "vis-ttl-${++proofSeq}", displayGen = 70L, displayValid = { true }, session = session, at = nowMs)
+                }
+                override suspend fun visualKeyboardSequenceFollowUp(frame: ControlFrame, onPostCheckRefusal: (JsonObject) -> Unit): CertifiedKeyboardFrame =
+                    CertifiedKeyboardFrame(frame, visualKeyboard(frame))
+                override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
+                    val ctx = currentCoroutineContext()[AutonomousKeyboardDispatchContext]!!
+                    assertTrue(ledger.verifyAndConsumeDispatch(ctx))
+                    dispatched += ctx.label
+                    editorText = if (ctx.label == "Space") "$editorText " else HangulKeyComposer.append(editorText, ctx.label)
+                    return ControlEffect(true, true, "gesture_completed")
+                }
+                override suspend fun apps(filter: String): JsonArray = buildJsonArray {}
+            }
+
+            val control = GenericControl(port, allowed = { true }, now = { nowMs })
+            val obs = control.observe(includeImage = true, imageScope = "keyboard", keyboardSequenceLabels = seqLabels)
+            val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+            val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val cert = control.certifiedKeyboardObservationDetailed(obsId, visId, session.epoch).certified!!
+            assertEquals(10_000L, VisualActionPolicy.maxProofAgeMs(cert.proof))
+            assertEquals(10_000L, VisualActionPolicy.maxProofAgeMs(cert.proof.copy(scope = "app", image = cert.proof.image.copy(source = ai.closepaw.model.ScreenImageSource.MEDIA_PROJECTION))))
+            assertEquals(60_000L, VisualActionPolicy.maxProofAgeMs(cert.proof.copy(scope = "app", image = cert.proof.image.copy(source = ai.closepaw.model.ScreenImageSource.ACCESSIBILITY_SCREENSHOT))))
+            val nodesByLabel = seqLabels.associateWith { lbl ->
+                if (lbl == "Space") cert.frame.nodes.single { it.keyboardImageCandidate }
+                else cert.frame.nodes.single { it.keyboardKey == lbl }
+            }
+            val proofSteps = sixLabels.map { lbl ->
+                val n = nodesByLabel.getValue(lbl)
+                val crop = KeyboardImageFallbackPolicy.crop(cert.proof, KeyboardImageFallbackPolicy.bounds(n.bounds)!!)!!
+                AutonomousCertifiedKeyStep(lbl, n.id, n.keyboardImageCandidate, crop,
+                    if (n.keyboardImageCandidate) "space_glyph" else "native_structural_and_live_surface")
+            }
+            val stepsJson = JsonArray(proofSteps.map { s ->
+                buildJsonObject {
+                    put("label", s.label); put("node_id", s.nodeId)
+                    put("image_rect", JsonArray(listOf(s.crop.left, s.crop.top, s.crop.right, s.crop.bottom).map(::JsonPrimitive)))
+                }
+            })
+            val res = control.visualKeySequenceAutonomous(
+                buildJsonObject {
+                    put("session_id", session.id); put("observation_id", obsId); put("visual_id", visId)
+                    put("visual_target_confirmed", false); put("text", "가 나 "); put("reuse_key_map", false)
+                    put("steps", stepsJson)
+                },
+                AutonomousKeyboardSequenceProof("nonce-ttl-$delayInsideKey1CheckpointMs", session.id, session.epoch, obsId, visId, proofSteps),
+                onKeyCheckpoint = { snap ->
+                    if (snap["event"]?.jsonPrimitive?.contentOrNull == "pre_dispatch_boundary" &&
+                        snap["pending_key_index"]?.jsonPrimitive?.intOrNull == 1) {
+                        // Simulate synchronous durable checkpoint write stalling across keyboard proof TTL!
+                        nowMs += delayInsideKey1CheckpointMs
+                    }
+                    true
+                },
+            )
+            session.end()
+            return Triple(res, dispatched, visualCaptures)
+        }
+
+        // 1. Exact 10_000ms inclusive boundary -> ALLOWED and completes cleanly!
+        val (okRes, okDisp, _) = runDelayedCheckpointCase(delayInsideKey1CheckpointMs = 10_000L)
+        assertTrue("10_000ms inclusive proof age must succeed: ${okRes.data}", okRes.success)
+        assertEquals(sixLabels, okDisp)
+
+        // 2. 10_001ms after synchronous checkpoint write -> REFUSED at actionNative, ZERO OS submission, ZERO silent proof refresh!
+        val (expRes, expDisp, expCaptures) = runDelayedCheckpointCase(delayInsideKey1CheckpointMs = 10_001L)
+        assertFalse(expRes.success)
+        assertEquals("visual_proof_invalid_or_expired", expRes.data["reason_code"]?.jsonPrimitive?.content)
+        assertEquals(false, expRes.data["action_attempted"]?.jsonPrimitive?.boolean)
+        assertEquals(false, expRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals("ZERO OS submission when keyboard proof expires during sync checkpoint", emptyList<String>(), expDisp)
+        assertEquals("ZERO silent proof refresh on expired proof", 1, expCaptures)
+    }
 }

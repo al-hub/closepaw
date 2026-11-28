@@ -3,6 +3,7 @@ package ai.closepaw.qa
 import ai.closepaw.chatgpt.control.ControlSession
 import ai.closepaw.platform.virtualdisplay.MediaProjectionConsentGate
 import ai.closepaw.platform.virtualdisplay.ProjectionConsentState
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
@@ -478,5 +479,129 @@ class DebugQaRunRequestTest {
         assertEquals(60_000L, partialFailureTimings["await_chrome_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
         assertNull(partialFailureTimings["chrome_prepare_elapsed_ms"])
         assertNull(partialFailureTimings["six_key_sequence_elapsed_ms"])
+    }
+
+    @Test fun r3_exactStructuralReadbackVerifier_rejectsEveryStaleCorruptMissingField_layoutSwitchUncertainty_andDiskFaults() {
+        val tempDir = java.nio.file.Files.createTempDirectory("closepaw-r3-readback").toFile()
+        try {
+            val runFile = java.io.File(tempDir, "one-stop-result.json")
+            val expectedKey4 = buildJsonObject {
+                put("run_id", "11111111-2222-3333-4444-555555555555")
+                put("source_commit", "deadbeef")
+                put("outcome", "IN_PROGRESS")
+                put("stage", "key_4_dispatch")
+                put("outcome_unknown", true)
+                put("actual_keys_dispatched", 3)
+                put("possible_dispatch_in_flight", true)
+                put("possible_dispatch_key", 4)
+                put("known_unconfirmed_submission_key", kotlinx.serialization.json.JsonNull)
+                put("dispatch_boundary_state", "possible_dispatch_write_ahead")
+                put("verified_keys", 3)
+                put("latest_engine_checkpoint", buildJsonObject {
+                    put("event", "pre_dispatch_boundary")
+                    put("pending_key_index", 4)
+                    put("last_confirmed_key", 3)
+                    put("pending_step_state", "dispatched_unconfirmed")
+                    put("outcome_unknown", true)
+                    put("known_submitted", false)
+                })
+            }
+
+            // 1. Exact intended snapshot written to disk -> PASS
+            runFile.writeText(expectedKey4.toString(), Charsets.UTF_8)
+            assertTrue(DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+
+            // 2. Every same-stage Key 4 field mutated INDIVIDUALLY (identity + stage + possible_dispatch_in_flight unchanged) -> MUST FAIL
+            fun mutateTop(key: String, value: kotlinx.serialization.json.JsonElement): JsonObject =
+                JsonObject(expectedKey4.toMutableMap().apply { put(key, value) })
+
+            fun mutateEngine(key: String, value: kotlinx.serialization.json.JsonElement): JsonObject {
+                val orig = expectedKey4["latest_engine_checkpoint"]!! as JsonObject
+                val mutated = JsonObject(orig.toMutableMap().apply { put(key, value) })
+                return mutateTop("latest_engine_checkpoint", mutated)
+            }
+
+            val individualCorruptions = listOf(
+                "actual_keys_dispatched" to mutateTop("actual_keys_dispatched", kotlinx.serialization.json.JsonPrimitive(2)),
+                "possible_dispatch_key" to mutateTop("possible_dispatch_key", kotlinx.serialization.json.JsonPrimitive(1)),
+                "known_unconfirmed_submission_key" to mutateTop("known_unconfirmed_submission_key", kotlinx.serialization.json.JsonPrimitive(4)),
+                "outcome_unknown" to mutateTop("outcome_unknown", kotlinx.serialization.json.JsonPrimitive(false)),
+                "verified_keys" to mutateTop("verified_keys", kotlinx.serialization.json.JsonPrimitive(0)),
+                "dispatch_boundary_state" to mutateTop("dispatch_boundary_state", kotlinx.serialization.json.JsonPrimitive("confirmed_or_not_dispatched")),
+                "engine.pending_key_index" to mutateEngine("pending_key_index", kotlinx.serialization.json.JsonPrimitive(1)),
+                "engine.last_confirmed_key" to mutateEngine("last_confirmed_key", kotlinx.serialization.json.JsonPrimitive(0)),
+                "engine.pending_step_state" to mutateEngine("pending_step_state", kotlinx.serialization.json.JsonPrimitive("not_dispatched")),
+                "engine.known_submitted" to mutateEngine("known_submitted", kotlinx.serialization.json.JsonPrimitive(true)),
+                "engine.event" to mutateEngine("event", kotlinx.serialization.json.JsonPrimitive("pre_touch_refused")),
+            )
+            for ((label, corrupt) in individualCorruptions) {
+                runFile.writeText(corrupt.toString(), Charsets.UTF_8)
+                assertFalse("Corrupted $label must fail exact readback", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+            }
+
+            // 3. Layout-switch uncertainty mismatch (same stage, possible_dispatch_in_flight=false, outcome_unknown flipped) -> MUST FAIL
+            val expectedLayout = buildJsonObject {
+                put("run_id", "11111111-2222-3333-4444-555555555555")
+                put("source_commit", "deadbeef")
+                put("outcome", "IN_PROGRESS")
+                put("stage", "layout_readiness_switch_dispatch")
+                put("outcome_unknown", true)
+                put("possible_dispatch_in_flight", false)
+            }
+            val staleLayout = JsonObject(expectedLayout.toMutableMap().apply {
+                put("outcome_unknown", kotlinx.serialization.json.JsonPrimitive(false))
+            })
+            runFile.writeText(staleLayout.toString(), Charsets.UTF_8)
+            assertFalse("Layout-switch outcome_unknown mismatch must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedLayout))
+            runFile.writeText(expectedLayout.toString(), Charsets.UTF_8)
+            assertTrue(DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedLayout))
+
+            // 4. Missing fields (including explicit JsonNull, nested object, required identity) & extra fields -> MUST FAIL
+            for (dropKey in listOf("possible_dispatch_key", "known_unconfirmed_submission_key", "latest_engine_checkpoint", "run_id")) {
+                val dropped = JsonObject(expectedKey4.toMutableMap().apply { remove(dropKey) })
+                runFile.writeText(dropped.toString(), Charsets.UTF_8)
+                assertFalse("Missing $dropKey must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+            }
+            val extraField = mutateTop("unexpected_extra", kotlinx.serialization.json.JsonPrimitive(true))
+            runFile.writeText(extraField.toString(), Charsets.UTF_8)
+            assertFalse("Unexpected extra field must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+
+            // Blank required identity fails even if both objects match!
+            val blankId = mutateTop("run_id", kotlinx.serialization.json.JsonPrimitive(""))
+            runFile.writeText(blankId.toString(), Charsets.UTF_8)
+            assertFalse("Blank required identity must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, blankId))
+
+            // 5. Actual disk / parse / size faults -> MUST FAIL
+            runFile.writeText("", Charsets.UTF_8)
+            assertFalse("Empty file must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+            runFile.writeText("{truncated", Charsets.UTF_8)
+            assertFalse("Corrupt JSON must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+            runFile.writeText("[1,2,3]", Charsets.UTF_8)
+            assertFalse("Non-object JSON must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(runFile, expectedKey4))
+            runFile.writeText(expectedKey4.toString(), Charsets.UTF_8)
+            assertFalse("Oversized file must fail",
+                DebugQaCanonicalPersistence.verifyJsonFileOnDisk(runFile, expectedKey4, DebugQaCanonicalPersistence.REQUIRED_RUN_IDENTITY_FIELDS, maxBytes = 10L))
+            assertFalse("Directory path must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(tempDir, expectedKey4))
+            assertFalse("Missing file must fail", DebugQaCanonicalPersistence.verifyRunSnapshotFile(java.io.File(tempDir, "missing.json"), expectedKey4))
+
+            // 6. Batch exact readback verifier
+            val batchFile = java.io.File(tempDir, "one-stop-batch.json")
+            val expectedBatch = buildJsonObject {
+                put("batch_id", "22222222-3333-4444-5555-666666666666")
+                put("source_commit", "deadbeef")
+                put("state", "PASS")
+                put("reason", "six_physical_keys_editor_and_caret_confirmed")
+                put("runs", kotlinx.serialization.json.buildJsonArray { add(expectedKey4) })
+            }
+            batchFile.writeText(expectedBatch.toString(), Charsets.UTF_8)
+            assertTrue(DebugQaCanonicalPersistence.verifyBatchSnapshotFile(batchFile, expectedBatch))
+            val corruptBatch = JsonObject(expectedBatch.toMutableMap().apply {
+                put("runs", kotlinx.serialization.json.buildJsonArray {})
+            })
+            batchFile.writeText(corruptBatch.toString(), Charsets.UTF_8)
+            assertFalse("Mutated nested batch runs must fail", DebugQaCanonicalPersistence.verifyBatchSnapshotFile(batchFile, expectedBatch))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

@@ -1539,7 +1539,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                     imageLabel == null && freshKey?.keyboardKey == dispatchCtx?.label
                 }
                 val visualIdAndAgeValid = input["visual_id"]?.jsonPrimitive?.content == proof.id &&
-                    System.currentTimeMillis() - proof.at in 0L..60_000L
+                    System.currentTimeMillis() - proof.at in 0L..VisualActionPolicy.maxProofAgeMs(proof)
                 val autonomousFieldsMatch = visualIdAndAgeValid && action == "visual_key" && !externalConfirmed &&
                     allowsAutonomousDebugKeyboardProof && dispatchCtx != null &&
                     dispatchCtx.nonce.isNotBlank() && dispatchCtx.sequenceNonce.isNotBlank() &&
