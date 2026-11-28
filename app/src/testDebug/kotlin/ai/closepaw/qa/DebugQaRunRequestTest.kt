@@ -329,12 +329,50 @@ class DebugQaRunRequestTest {
         val batchOther = "99999999-3333-4444-5555-666666666666"
         val sha = "abc123commit"
 
+        fun makePassRun(batchId: String, runId: String) = buildJsonObject {
+            put("schema_version", 3)
+            put("run_id", runId)
+            put("batch_id", batchId)
+            put("source_commit", sha)
+            put("suite", DebugQaMode.SIX_KEY.code)
+            put("diagnostic_only", false)
+            put("fixture_package", "com.android.chrome")
+            put("input_method_package", "com.samsung.android.honeyboard")
+            put("outcome", "PASS")
+            put("reason", "six_physical_keys_editor_and_caret_confirmed")
+            put("goal_verified", true)
+            put("completed_keys", 6)
+            put("touch_attempts", 6)
+            put("actual_keys_dispatched", 6)
+            put("possible_dispatch_in_flight", false)
+            put("outcome_unknown", false)
+            put("confirmed_text", "가 나 ")
+            put("confirmed_caret", 4)
+            put("final_text", "가 나 ")
+            put("final_caret_start", 4)
+            put("final_caret_end", 4)
+            put("repetitions_completed", 1)
+            put("dispatch_boundary_state", "confirmed_or_not_dispatched")
+            put("failure_count", 0)
+        }
+
         fun makeBatch(id: String, state: String, reason: String = "six_physical_keys_editor_and_caret_confirmed") = buildJsonObject {
+            put("schema_version", 3)
             put("batch_id", id)
             put("source_commit", sha)
             put("state", state)
             put("reason", reason)
+            put("mode", DebugQaMode.SIX_KEY.code)
+            put("pre_run_terminal", false)
+            put("repetitions_requested", DebugQaBatchPolicy.REPETITIONS)
             put("repetitions_completed", if (state == "PASS") 3 else 0)
+            put("runs", kotlinx.serialization.json.buildJsonArray {
+                if (state == "PASS") {
+                    add(makePassRun(id, "aaaaaaaa-1111-2222-3333-444444444441"))
+                    add(makePassRun(id, "aaaaaaaa-1111-2222-3333-444444444442"))
+                    add(makePassRun(id, "aaaaaaaa-1111-2222-3333-444444444443"))
+                }
+            })
         }
 
         val passA = makeBatch(batchA, "PASS")
@@ -603,5 +641,254 @@ class DebugQaRunRequestTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test fun r3_1_producerErrorAndColdReadCanonicalBatchValidation_rejectsIncompleteMalformedPass_preservesValid3of3DiagnosticAndNonPass() {
+        val batchId = "33333333-4444-5555-6666-777777777777"
+        val otherBatchId = "88888888-4444-5555-6666-777777777777"
+        val sha = "commitr31p1"
+        val run1Id = "11111111-aaaa-bbbb-cccc-000000000001"
+        val run2Id = "11111111-aaaa-bbbb-cccc-000000000002"
+        val run3Id = "11111111-aaaa-bbbb-cccc-000000000003"
+        val diagRunId = "11111111-aaaa-bbbb-cccc-000000000099"
+
+        fun validPassRun(runId: String, repIndex: Int? = null, overrides: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap()): JsonObject {
+            val base = linkedMapOf<String, kotlinx.serialization.json.JsonElement>(
+                "schema_version" to kotlinx.serialization.json.JsonPrimitive(3),
+                "run_id" to kotlinx.serialization.json.JsonPrimitive(runId),
+                "batch_id" to kotlinx.serialization.json.JsonPrimitive(batchId),
+                "source_commit" to kotlinx.serialization.json.JsonPrimitive(sha),
+                "suite" to kotlinx.serialization.json.JsonPrimitive(DebugQaMode.SIX_KEY.code),
+                "diagnostic_only" to kotlinx.serialization.json.JsonPrimitive(false),
+                "fixture_package" to kotlinx.serialization.json.JsonPrimitive("com.android.chrome"),
+                "input_method_package" to kotlinx.serialization.json.JsonPrimitive("com.samsung.android.honeyboard"),
+                "outcome" to kotlinx.serialization.json.JsonPrimitive("PASS"),
+                "reason" to kotlinx.serialization.json.JsonPrimitive("six_physical_keys_editor_and_caret_confirmed"),
+                "goal_verified" to kotlinx.serialization.json.JsonPrimitive(true),
+                "completed_keys" to kotlinx.serialization.json.JsonPrimitive(6),
+                "touch_attempts" to kotlinx.serialization.json.JsonPrimitive(6),
+                "actual_keys_dispatched" to kotlinx.serialization.json.JsonPrimitive(6),
+                "possible_dispatch_in_flight" to kotlinx.serialization.json.JsonPrimitive(false),
+                "outcome_unknown" to kotlinx.serialization.json.JsonPrimitive(false),
+                "confirmed_text" to kotlinx.serialization.json.JsonPrimitive("가 나 "),
+                "confirmed_caret" to kotlinx.serialization.json.JsonPrimitive(4),
+                "final_text" to kotlinx.serialization.json.JsonPrimitive("가 나 "),
+                "final_caret_start" to kotlinx.serialization.json.JsonPrimitive(4),
+                "final_caret_end" to kotlinx.serialization.json.JsonPrimitive(4),
+                "repetitions_completed" to kotlinx.serialization.json.JsonPrimitive(1),
+                "dispatch_boundary_state" to kotlinx.serialization.json.JsonPrimitive("confirmed_or_not_dispatched"),
+                "failure_count" to kotlinx.serialization.json.JsonPrimitive(0),
+            )
+            repIndex?.let { base["repetition_index"] = kotlinx.serialization.json.JsonPrimitive(it) }
+            for ((k, v) in overrides) base[k] = v
+            return JsonObject(base)
+        }
+
+        fun validDiagRun(overrides: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap()): JsonObject {
+            val base = linkedMapOf<String, kotlinx.serialization.json.JsonElement>(
+                "schema_version" to kotlinx.serialization.json.JsonPrimitive(3),
+                "run_id" to kotlinx.serialization.json.JsonPrimitive(diagRunId),
+                "batch_id" to kotlinx.serialization.json.JsonPrimitive(batchId),
+                "source_commit" to kotlinx.serialization.json.JsonPrimitive(sha),
+                "suite" to kotlinx.serialization.json.JsonPrimitive(DebugQaMode.STRUCTURE.code),
+                "diagnostic_only" to kotlinx.serialization.json.JsonPrimitive(true),
+                "outcome" to kotlinx.serialization.json.JsonPrimitive("DIAGNOSTIC_COMPLETE"),
+                "reason" to kotlinx.serialization.json.JsonPrimitive("structural_key_evidence_captured_without_input"),
+                "outcome_unknown" to kotlinx.serialization.json.JsonPrimitive(false),
+                "completed_keys" to kotlinx.serialization.json.JsonPrimitive(0),
+                "touch_attempts" to kotlinx.serialization.json.JsonPrimitive(0),
+                "actual_keys_dispatched" to kotlinx.serialization.json.JsonPrimitive(0),
+                "possible_dispatch_in_flight" to kotlinx.serialization.json.JsonPrimitive(false),
+            )
+            for ((k, v) in overrides) base[k] = v
+            return JsonObject(base)
+        }
+
+        fun buildBatch(
+            state: String = "PASS",
+            reason: String = "six_physical_keys_editor_and_caret_confirmed",
+            mode: String = DebugQaMode.SIX_KEY.code,
+            preRun: Boolean = false,
+            reqReps: Int = 3,
+            compReps: Int = 3,
+            runs: List<kotlinx.serialization.json.JsonElement> = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id)),
+            overrides: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap(),
+            dropKeys: Set<String> = emptySet(),
+        ): JsonObject {
+            val base = linkedMapOf<String, kotlinx.serialization.json.JsonElement>(
+                "schema_version" to kotlinx.serialization.json.JsonPrimitive(3),
+                "batch_id" to kotlinx.serialization.json.JsonPrimitive(batchId),
+                "source_commit" to kotlinx.serialization.json.JsonPrimitive(sha),
+                "state" to kotlinx.serialization.json.JsonPrimitive(state),
+                "reason" to kotlinx.serialization.json.JsonPrimitive(reason),
+                "mode" to kotlinx.serialization.json.JsonPrimitive(mode),
+                "pre_run_terminal" to kotlinx.serialization.json.JsonPrimitive(preRun),
+                "repetitions_requested" to kotlinx.serialization.json.JsonPrimitive(reqReps),
+                "repetitions_completed" to kotlinx.serialization.json.JsonPrimitive(compReps),
+                "runs" to kotlinx.serialization.json.JsonArray(runs),
+            )
+            for ((k, v) in overrides) base[k] = v
+            for (k in dropKeys) base.remove(k)
+            return JsonObject(base)
+        }
+
+        // 1. Producer Error/Throwable counterexample: Run 1 of 3 PASSES, Run 2 throws fatal Error (not Exception)!
+        //    - resolveBatchStepOutcome MUST keep batchState="IN_PROGRESS" after Run 1 (NEVER "PASS" early).
+        //    - Fatal Error MUST NOT be swallowed; finally finalizes to UNKNOWN ("aborted_mid_batch_error"), ZERO run 3!
+        val results = mutableListOf<JsonObject>()
+        var terminal = "FAILED"
+        var reason = "qa_service_failed"
+        var executedRuns = 0
+        var fatalPropagated = false
+        try {
+            try {
+                for (index in 0 until DebugQaMode.SIX_KEY.repetitions) {
+                    executedRuns++
+                    val runResult = when (index) {
+                        0 -> validPassRun(run1Id)
+                        1 -> throw AssertionError("simulated_fatal_error_in_run2")
+                        else -> error("run 3 must never execute after fatal Error in run 2")
+                    }
+                    results += runResult
+                    val step = DebugQaCanonicalPersistence.resolveBatchStepOutcome(DebugQaMode.SIX_KEY, index, runResult)
+                    terminal = step.batchState
+                    reason = runResult["reason"]!!.jsonPrimitive.content
+                    assertEquals("Run 1 of 3 must NEVER promote overall batch state to PASS", "IN_PROGRESS", terminal)
+                    assertTrue(step.shouldContinue)
+                }
+            } catch (_: Exception) {
+                fail("Fatal Error must not be caught by Exception handler")
+            } finally {
+                val finalized = DebugQaCanonicalPersistence.finalizeTerminalBatchState(
+                    mode = DebugQaMode.SIX_KEY,
+                    batchId = batchId,
+                    sourceCommit = sha,
+                    candidateState = terminal,
+                    candidateReason = reason,
+                    results = results,
+                )
+                terminal = finalized.state
+                reason = finalized.reason
+            }
+        } catch (_: AssertionError) {
+            fatalPropagated = true
+        }
+        assertTrue("Fatal Error must propagate (not be swallowed)", fatalPropagated)
+        assertEquals(2, executedRuns)
+        assertEquals(1, results.size)
+        assertEquals("UNKNOWN", terminal)
+        assertEquals("aborted_mid_batch_error", reason)
+
+        // Even if a buggy caller passed candidateState="PASS" with only 1/3 runs -> producer & persistence guards downgrade to UNKNOWN!
+        val forced1of3 = DebugQaCanonicalPersistence.finalizeTerminalBatchState(
+            mode = DebugQaMode.SIX_KEY, batchId = batchId, sourceCommit = sha,
+            candidateState = "PASS", candidateReason = "six_physical_keys_editor_and_caret_confirmed",
+            results = listOf(validPassRun(run1Id)),
+        )
+        assertEquals("UNKNOWN", forced1of3.state)
+        assertEquals("incomplete_batch_pass_refused", forced1of3.reason)
+
+        val badPassBatch = buildBatch(compReps = 1, runs = listOf(validPassRun(run1Id)))
+        val guarded = DebugQaCanonicalPersistence.guardCanonicalBatchForPersistence(badPassBatch, batchId, sha)
+        assertEquals("UNKNOWN", guarded["state"]?.jsonPrimitive?.content)
+        assertEquals("incomplete_batch_pass_refused", guarded["reason"]?.jsonPrimitive?.content)
+
+        // 2. Valid full 3/3 PASS (with and without ordered repetition_index 0..2 / 1..3) -> ACCEPTED!
+        val valid3of3 = buildBatch()
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(valid3of3, batchId, sha))
+        val valid3of3ZeroIdx = buildBatch(runs = listOf(validPassRun(run1Id, 0), validPassRun(run2Id, 1), validPassRun(run3Id, 2)))
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(valid3of3ZeroIdx, batchId, sha))
+        val valid3of3OneIdx = buildBatch(runs = listOf(validPassRun(run1Id, 1), validPassRun(run2Id, 2), validPassRun(run3Id, 3)))
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(valid3of3OneIdx, batchId, sha))
+        val lookupValid = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchId, sha, historyCopy = valid3of3, latestCopy = null)
+        assertTrue(lookupValid is DebugQaCanonicalPersistence.CanonicalBatchLookup.Found)
+        val postValid = DebugQaCanonicalPersistence.resolvePostCrashStatus("RUNNING", "key_6_confirmed", batchId, lookupValid)
+        assertEquals("PASS", postValid.state)
+        assertTrue(postValid.durableBatchVerified)
+
+        // 3. Cold-read / post-crash rejections: missing, partial, repeated, wrong-evidence, wrong-type PASS -> ALL REJECTED!
+        val invalidPassBatches = listOf(
+            "missing_runs_field" to buildBatch(dropKeys = setOf("runs")),
+            "empty_runs" to buildBatch(runs = emptyList()),
+            "partial_1_of_3_runs" to buildBatch(compReps = 1, runs = listOf(validPassRun(run1Id))),
+            "partial_2_of_3_runs" to buildBatch(compReps = 2, runs = listOf(validPassRun(run1Id), validPassRun(run2Id))),
+            "count_mismatch_comp2_with_3runs" to buildBatch(compReps = 2),
+            "req_reps_1_for_pass" to buildBatch(reqReps = 1),
+            "pre_run_true_pass" to buildBatch(preRun = true),
+            "wrong_mode_diagnostic_pass" to buildBatch(mode = DebugQaMode.STRUCTURE.code),
+            "blank_reason_pass" to buildBatch(reason = ""),
+            "wrong_schema_version" to buildBatch(overrides = mapOf("schema_version" to kotlinx.serialization.json.JsonPrimitive(2))),
+            "duplicate_run_id" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run1Id), validPassRun(run3Id))),
+            "out_of_order_repetition_index" to buildBatch(runs = listOf(validPassRun(run1Id, 0), validPassRun(run2Id, 2), validPassRun(run3Id, 1))),
+            "duplicate_repetition_index" to buildBatch(runs = listOf(validPassRun(run1Id, 0), validPassRun(run2Id, 1), validPassRun(run3Id, 1))),
+            "run_wrong_batch_id" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id, overrides = mapOf("batch_id" to kotlinx.serialization.json.JsonPrimitive(otherBatchId))), validPassRun(run3Id))),
+            "run_wrong_final_text" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("final_text" to kotlinx.serialization.json.JsonPrimitive("가 나"))))),
+            "run_wrong_caret" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("final_caret_end" to kotlinx.serialization.json.JsonPrimitive(3))))),
+            "run_outcome_unknown_true" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("outcome_unknown" to kotlinx.serialization.json.JsonPrimitive(true))))),
+            "run_duplicate_submission_7" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("actual_keys_dispatched" to kotlinx.serialization.json.JsonPrimitive(7))))),
+            "run_possible_dispatch_true" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("possible_dispatch_in_flight" to kotlinx.serialization.json.JsonPrimitive(true))))),
+            "run_wrong_fixture_pkg" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("fixture_package" to kotlinx.serialization.json.JsonPrimitive("com.evil.app"))))),
+            "run_wrong_ime_pkg" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("input_method_package" to kotlinx.serialization.json.JsonPrimitive("com.other.ime"))))),
+            // Wrong JSON types (must fail closed, NEVER throw!)
+            "wrong_type_runs_string" to buildBatch(overrides = mapOf("runs" to kotlinx.serialization.json.JsonPrimitive("not_an_array"))),
+            "wrong_type_runs_element_int" to buildBatch(runs = listOf(kotlinx.serialization.json.JsonPrimitive(123))),
+            "wrong_type_comp_reps_string" to buildBatch(overrides = mapOf("repetitions_completed" to kotlinx.serialization.json.JsonPrimitive("3"))),
+            "wrong_type_goal_verified_string" to buildBatch(runs = listOf(validPassRun(run1Id), validPassRun(run2Id), validPassRun(run3Id, overrides = mapOf("goal_verified" to kotlinx.serialization.json.JsonPrimitive("true"))))),
+            "wrong_type_pre_run_string" to buildBatch(overrides = mapOf("pre_run_terminal" to kotlinx.serialization.json.JsonPrimitive("false"))),
+            "wrong_type_schema_string" to buildBatch(overrides = mapOf("schema_version" to kotlinx.serialization.json.JsonPrimitive("3"))),
+        )
+        for ((label, bad) in invalidPassBatches) {
+            assertFalse("Invalid PASS batch '$label' MUST be rejected", DebugQaCanonicalPersistence.isValidCanonicalBatch(bad, batchId, sha))
+            val lookup = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchId, sha, historyCopy = bad, latestCopy = bad)
+            assertTrue("Invalid PASS '$label' must resolve to Missing, got $lookup", lookup is DebugQaCanonicalPersistence.CanonicalBatchLookup.Missing)
+            val postCrash = DebugQaCanonicalPersistence.resolvePostCrashStatus("PASS", "six_physical_keys_editor_and_caret_confirmed", batchId, lookup)
+            assertEquals("UNKNOWN", postCrash.state)
+            assertFalse(postCrash.durableBatchVerified)
+        }
+
+        // 4. Genuine DIAGNOSTIC_COMPLETE, pre-run terminal, and non-PASS terminal batches MUST still be accepted!
+        val validDiagBatch = buildBatch(
+            state = "DIAGNOSTIC_COMPLETE",
+            reason = "structural_key_evidence_captured_without_input",
+            mode = DebugQaMode.STRUCTURE.code,
+            preRun = false,
+            reqReps = 1,
+            compReps = 0,
+            runs = listOf(validDiagRun()),
+        )
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(validDiagBatch, batchId, sha))
+        val invalidDiagNoRuns = buildBatch(
+            state = "DIAGNOSTIC_COMPLETE", reason = "structural_key_evidence_captured_without_input",
+            mode = DebugQaMode.STRUCTURE.code, preRun = false, reqReps = 1, compReps = 0, runs = emptyList(),
+        )
+        assertFalse(DebugQaCanonicalPersistence.isValidCanonicalBatch(invalidDiagNoRuns, batchId, sha))
+
+        for (preState in listOf("DENIED", "BUSY", "DUPLICATE", "BLOCKED", "CANCELLED")) {
+            val preRunSnap = DebugQaLifecyclePolicy.buildPreRunBatchSnapshot(
+                batchId = batchId, requestId = run1Id, sourceCommit = sha,
+                versionName = "0.1.170-capturecandidate", versionCode = 171,
+                mode = if (preState == "DENIED") null else DebugQaMode.SIX_KEY,
+                state = preState, stage = "pre_run", reason = "pre_run_reason",
+            )
+            assertTrue("Legitimate pre-run $preState must remain valid",
+                DebugQaCanonicalPersistence.isValidCanonicalBatch(preRunSnap, batchId, sha))
+        }
+
+        val blockedZeroRuns = buildBatch(
+            state = "BLOCKED", reason = "android_observation_approval_unavailable",
+            mode = DebugQaMode.SIX_KEY.code, preRun = false, reqReps = 3, compReps = 0, runs = emptyList(),
+        )
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(blockedZeroRuns, batchId, sha))
+
+        val partialPassThenBlocked = buildBatch(
+            state = "BLOCKED", reason = "chrome_preparation_refused",
+            mode = DebugQaMode.SIX_KEY.code, preRun = false, reqReps = 3, compReps = 1,
+            runs = listOf(validPassRun(run1Id), validPassRun(run2Id, overrides = mapOf("outcome" to kotlinx.serialization.json.JsonPrimitive("BLOCKED"), "goal_verified" to kotlinx.serialization.json.JsonPrimitive(false)))),
+        )
+        assertTrue(DebugQaCanonicalPersistence.isValidCanonicalBatch(partialPassThenBlocked, batchId, sha))
+
+        // Conflict handling preserved: valid 3/3 PASS vs valid BLOCKED with same batchId -> Conflict!
+        val conflict = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchId, sha, historyCopy = valid3of3, latestCopy = blockedZeroRuns)
+        assertTrue(conflict is DebugQaCanonicalPersistence.CanonicalBatchLookup.Conflict)
     }
 }

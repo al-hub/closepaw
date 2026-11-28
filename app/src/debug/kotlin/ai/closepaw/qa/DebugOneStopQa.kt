@@ -1031,7 +1031,15 @@ internal object DebugOneStopQa {
             val file = batchFile(context)
             if (!file.isFile || file.length() !in 1L..DebugQaLifecyclePolicy.MAX_BATCH_FILE_BYTES) return@synchronized null
             runCatching { Json.parseToJsonElement(file.readText()).jsonObject }.getOrNull()
-                ?.takeIf { it["source_commit"]?.jsonPrimitive?.content == BuildConfig.CAPTURE_QA_SOURCE_SHA }
+                ?.takeIf { batch ->
+                    val source = (batch["source_commit"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    if (source != BuildConfig.CAPTURE_QA_SOURCE_SHA) return@takeIf false
+                    val state = (batch["state"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    if (state == "IN_PROGRESS") return@takeIf true
+                    val id = (batch["batch_id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                        ?: return@takeIf false
+                    DebugQaCanonicalPersistence.isValidCanonicalBatch(batch, id, BuildConfig.CAPTURE_QA_SOURCE_SHA)
+                }
         }
     }
     private fun readBatchJson(file: File): JsonObject? {
@@ -1142,10 +1150,13 @@ internal object DebugOneStopQa {
     ): DebugQaCanonicalPersistence.BatchResult {
         require(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
         return synchronized(batchFileLock) {
+            val safeCanonicalBatch = DebugQaCanonicalPersistence.guardCanonicalBatchForPersistence(
+                canonicalBatch, id, BuildConfig.CAPTURE_QA_SOURCE_SHA,
+            )
             val historyFile = File(context.filesDir, "debug-qa/history/batch-$id.json")
             val latestFile = batchFile(context)
             DebugQaCanonicalPersistence.persistBatchAndExport(
-                canonicalBatch = canonicalBatch,
+                canonicalBatch = safeCanonicalBatch,
                 writeHistory = { snapshot ->
                     check(id.matches(Regex("[a-f0-9-]{36}")))
                     atomicWrite(historyFile, snapshot)

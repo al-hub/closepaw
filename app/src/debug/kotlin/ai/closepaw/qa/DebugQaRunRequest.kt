@@ -323,16 +323,305 @@ internal object DebugQaCanonicalPersistence {
         verifier == null || verifier(snapshot)
     }.getOrDefault(false)) DebugQaStorageStatus.SAVED else DebugQaStorageStatus.FAILED
 
+    private val UUID_REGEX = Regex("[a-f0-9-]{36}")
+    private const val EXPECTED_BENCHMARK_TEXT = "가 나 "
+    private const val EXPECTED_FIXTURE_PACKAGE = "com.android.chrome"
+    private const val EXPECTED_IME_PACKAGE = "com.samsung.android.honeyboard"
+    private const val EXPECTED_SCHEMA_VERSION = 3
+
+    internal data class BatchStepDecision(
+        val batchState: String,
+        val shouldContinue: Boolean,
+    )
+
+    internal data class FinalizedBatchOutcome(
+        val state: String,
+        val reason: String,
+    )
+
+    private fun JsonObject.strictString(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+    private fun JsonObject.strictBoolean(key: String): Boolean? =
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+
+    private fun JsonObject.strictInt(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+
+    private fun JsonObject.strictArray(key: String): JsonArray? =
+        this[key] as? JsonArray
+
+    /**
+     * Single shared pure-JVM predicate for a verified 6-key PASS run's evidence.
+     * Used by BOTH `DebugQaBatchPolicy.mayProceedAfter` (producer) and canonical batch
+     * cold-read/recovery/export validation (consumer) to prevent drift.
+     */
+    fun isVerifiedSixKeyPassRunEvidence(run: JsonObject): Boolean = runCatching {
+        if (run.strictString("outcome") != "PASS") return@runCatching false
+        if (run.strictBoolean("goal_verified") != true) return@runCatching false
+        if (run.strictInt("completed_keys") != 6) return@runCatching false
+        if (run.strictInt("touch_attempts") != 6) return@runCatching false
+        if (run.strictBoolean("outcome_unknown") != false) return@runCatching false
+        if (run.strictString("final_text") != EXPECTED_BENCHMARK_TEXT) return@runCatching false
+        if (run.strictInt("final_caret_start") != 4) return@runCatching false
+        if (run.strictInt("final_caret_end") != 4) return@runCatching false
+        // If present, additional producer evidence fields must agree (no duplicate submissions or drift).
+        if ("actual_keys_dispatched" in run && run.strictInt("actual_keys_dispatched") != 6) return@runCatching false
+        if ("possible_dispatch_in_flight" in run && run.strictBoolean("possible_dispatch_in_flight") != false) return@runCatching false
+        if ("possible_dispatch_key" in run && run["possible_dispatch_key"] != JsonNull) return@runCatching false
+        if ("known_unconfirmed_submission_key" in run && run["known_unconfirmed_submission_key"] != JsonNull) return@runCatching false
+        if ("dispatch_boundary_state" in run && run.strictString("dispatch_boundary_state") != "confirmed_or_not_dispatched") return@runCatching false
+        if ("confirmed_text" in run && run.strictString("confirmed_text") != EXPECTED_BENCHMARK_TEXT) return@runCatching false
+        if ("confirmed_caret" in run && run.strictInt("confirmed_caret") != 4) return@runCatching false
+        if ("diagnostic_only" in run && run.strictBoolean("diagnostic_only") != false) return@runCatching false
+        if ("suite" in run && run.strictString("suite") != DebugQaMode.SIX_KEY.code) return@runCatching false
+        if ("fixture_package" in run && run.strictString("fixture_package") != EXPECTED_FIXTURE_PACKAGE) return@runCatching false
+        if ("input_method_package" in run && run.strictString("input_method_package") != EXPECTED_IME_PACKAGE) return@runCatching false
+        if ("repetitions_completed" in run && run.strictInt("repetitions_completed") != 1) return@runCatching false
+        if ("failure_count" in run && run.strictInt("failure_count") != 0) return@runCatching false
+        true
+    }.getOrDefault(false)
+
+    /**
+     * Strict per-run validation inside a canonical 6-key PASS batch: requires full identity,
+     * schema, editor/IME target binding, zero duplicate/uncertain submissions, and verified
+     * 6-key final text ("가 나 ") + caret (4/4).
+     */
+    fun isValidCanonicalPassRun(
+        run: JsonObject,
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+    ): Boolean = runCatching {
+        if (!isVerifiedSixKeyPassRunEvidence(run)) return@runCatching false
+        if (run.strictInt("schema_version") != EXPECTED_SCHEMA_VERSION) return@runCatching false
+        val runId = run.strictString("run_id") ?: return@runCatching false
+        if (!runId.matches(UUID_REGEX)) return@runCatching false
+        if (run.strictString("batch_id") != expectedBatchId) return@runCatching false
+        if (run.strictString("source_commit") != expectedSourceCommit) return@runCatching false
+        if (run.strictString("reason").isNullOrBlank()) return@runCatching false
+        if (run.strictString("suite") != DebugQaMode.SIX_KEY.code) return@runCatching false
+        if (run.strictBoolean("diagnostic_only") != false) return@runCatching false
+        if (run.strictString("fixture_package") != EXPECTED_FIXTURE_PACKAGE) return@runCatching false
+        if (run.strictString("input_method_package") != EXPECTED_IME_PACKAGE) return@runCatching false
+        if (run.strictInt("actual_keys_dispatched") != 6) return@runCatching false
+        if (run.strictBoolean("possible_dispatch_in_flight") != false) return@runCatching false
+        if (run.strictString("confirmed_text") != EXPECTED_BENCHMARK_TEXT) return@runCatching false
+        if (run.strictInt("confirmed_caret") != 4) return@runCatching false
+        if (run.strictInt("repetitions_completed") != 1) return@runCatching false
+        true
+    }.getOrDefault(false)
+
+    fun isValidCanonicalDiagnosticRun(
+        run: JsonObject,
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+    ): Boolean = runCatching {
+        if (run.strictInt("schema_version") != EXPECTED_SCHEMA_VERSION) return@runCatching false
+        val runId = run.strictString("run_id") ?: return@runCatching false
+        if (!runId.matches(UUID_REGEX)) return@runCatching false
+        if (run.strictString("batch_id") != expectedBatchId) return@runCatching false
+        if (run.strictString("source_commit") != expectedSourceCommit) return@runCatching false
+        if (run.strictString("outcome") != "DIAGNOSTIC_COMPLETE") return@runCatching false
+        if (run.strictString("reason").isNullOrBlank()) return@runCatching false
+        if (run.strictString("suite") != DebugQaMode.STRUCTURE.code) return@runCatching false
+        if (run.strictBoolean("diagnostic_only") != true) return@runCatching false
+        if (run.strictBoolean("outcome_unknown") != false) return@runCatching false
+        if (run.strictInt("completed_keys") != 0) return@runCatching false
+        if (run.strictInt("touch_attempts") != 0) return@runCatching false
+        if ("actual_keys_dispatched" in run && run.strictInt("actual_keys_dispatched") != 0) return@runCatching false
+        if ("possible_dispatch_in_flight" in run && run.strictBoolean("possible_dispatch_in_flight") != false) return@runCatching false
+        true
+    }.getOrDefault(false)
+
+    private fun validateDistinctOrderedRuns(
+        runs: List<JsonObject>,
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+    ): Boolean {
+        val seenRunIds = mutableSetOf<String>()
+        val repetitionIndices = mutableListOf<Int>()
+        var anyRepetitionIndex = false
+        for (run in runs) {
+            val runId = run.strictString("run_id") ?: return false
+            if (!runId.matches(UUID_REGEX) || !seenRunIds.add(runId)) return false
+            if (run.strictString("batch_id") != expectedBatchId) return false
+            if (run.strictString("source_commit") != expectedSourceCommit) return false
+            if ("repetition_index" in run) {
+                anyRepetitionIndex = true
+                val repIdx = run.strictInt("repetition_index") ?: return false
+                repetitionIndices += repIdx
+            }
+        }
+        if (anyRepetitionIndex) {
+            if (repetitionIndices.size != runs.size) return false
+            val zeroBased = (0 until runs.size).toList()
+            val oneBased = (1..runs.size).toList()
+            if (repetitionIndices != zeroBased && repetitionIndices != oneBased) return false
+        }
+        return true
+    }
+
+    /**
+     * Producer step transition: NEVER promotes overall batch state to PASS before the final
+     * requested repetition completes.
+     */
+    fun resolveBatchStepOutcome(
+        mode: DebugQaMode,
+        stepIndex: Int,
+        stepResult: JsonObject,
+    ): BatchStepDecision {
+        val stepTerminal = DebugQaBatchPolicy.terminalState(mode, stepResult)
+        return if (stepTerminal == "PASS" && stepIndex < mode.repetitions - 1) {
+            BatchStepDecision(batchState = "IN_PROGRESS", shouldContinue = true)
+        } else {
+            BatchStepDecision(batchState = stepTerminal, shouldContinue = false)
+        }
+    }
+
+    /**
+     * Shared producer finalization guard executed in `finally` before building/persisting the
+     * terminal canonical batch. Downgrades any incomplete or inconsistent PASS (including
+     * mid-batch non-Exception Error/Throwable aborts leaving IN_PROGRESS or <3 verified runs)
+     * to UNKNOWN with zero replay or re-entry.
+     */
+    fun finalizeTerminalBatchState(
+        mode: DebugQaMode,
+        batchId: String,
+        sourceCommit: String,
+        candidateState: String,
+        candidateReason: String,
+        results: List<JsonObject>,
+    ): FinalizedBatchOutcome {
+        val safeReason = candidateReason.takeIf { it.isNotBlank() } ?: "unavailable"
+        if (candidateState == "IN_PROGRESS") {
+            return FinalizedBatchOutcome("UNKNOWN", "aborted_mid_batch_error")
+        }
+        if (candidateState == "PASS") {
+            val validPass = !mode.diagnosticOnly &&
+                mode.repetitions == DebugQaBatchPolicy.REPETITIONS &&
+                results.size == DebugQaBatchPolicy.REPETITIONS &&
+                validateDistinctOrderedRuns(results, batchId, sourceCommit) &&
+                results.all { isValidCanonicalPassRun(it, batchId, sourceCommit) }
+            return if (validPass) {
+                FinalizedBatchOutcome("PASS", safeReason)
+            } else {
+                FinalizedBatchOutcome("UNKNOWN", "incomplete_batch_pass_refused")
+            }
+        }
+        if (candidateState == "DIAGNOSTIC_COMPLETE") {
+            val validDiag = mode.diagnosticOnly &&
+                results.size == 1 &&
+                validateDistinctOrderedRuns(results, batchId, sourceCommit) &&
+                isValidCanonicalDiagnosticRun(results[0], batchId, sourceCommit)
+            return if (validDiag) {
+                FinalizedBatchOutcome("DIAGNOSTIC_COMPLETE", safeReason)
+            } else {
+                FinalizedBatchOutcome("UNKNOWN", "incomplete_diagnostic_refused")
+            }
+        }
+        return if (DebugQaLifecyclePolicy.isExportableTerminalState(candidateState)) {
+            FinalizedBatchOutcome(candidateState, safeReason)
+        } else {
+            FinalizedBatchOutcome("UNKNOWN", "invalid_terminal_batch_state")
+        }
+    }
+
+    /**
+     * Defense-in-depth persistence guard: ensures an invalid or incomplete PASS/DIAGNOSTIC_COMPLETE
+     * batch snapshot can never be persisted or exported even by a direct caller.
+     */
+    fun guardCanonicalBatchForPersistence(
+        batch: JsonObject,
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+    ): JsonObject {
+        val state = batch.strictString("state")
+        if (state !in setOf("PASS", "DIAGNOSTIC_COMPLETE")) return batch
+        if (isValidCanonicalBatch(batch, expectedBatchId, expectedSourceCommit)) return batch
+        val downgradeReason = if (state == "PASS") "incomplete_batch_pass_refused" else "incomplete_diagnostic_refused"
+        return buildJsonObject {
+            for ((k, v) in batch) {
+                when (k) {
+                    "state" -> put("state", "UNKNOWN")
+                    "reason" -> put("reason", downgradeReason)
+                    else -> put(k, v)
+                }
+            }
+        }
+    }
+
+    /**
+     * Authoritative cold-read / restore / recovery / export canonical batch validator.
+     * Fails closed (false, never throwing) on any missing, malformed, wrong-type, corrupt,
+     * duplicate, or evidence-incomplete canonical batch — while preserving all legitimate
+     * 3/3 PASS, 1/1 DIAGNOSTIC_COMPLETE, and non-PASS / pre-run terminal batches.
+     */
     fun isValidCanonicalBatch(
         candidate: JsonObject?,
         expectedBatchId: String,
         expectedSourceCommit: String,
-    ): Boolean {
-        if (candidate == null) return false
-        if (candidate["batch_id"]?.jsonPrimitive?.contentOrNull != expectedBatchId) return false
-        if (candidate["source_commit"]?.jsonPrimitive?.contentOrNull != expectedSourceCommit) return false
-        return DebugQaLifecyclePolicy.isExportableTerminalState(candidate["state"]?.jsonPrimitive?.contentOrNull)
-    }
+    ): Boolean = runCatching {
+        if (candidate == null) return@runCatching false
+        if (!expectedBatchId.matches(UUID_REGEX) || expectedSourceCommit.isBlank()) return@runCatching false
+        if (candidate.strictInt("schema_version") != EXPECTED_SCHEMA_VERSION) return@runCatching false
+        if (candidate.strictString("batch_id") != expectedBatchId) return@runCatching false
+        if (candidate.strictString("source_commit") != expectedSourceCommit) return@runCatching false
+        val state = candidate.strictString("state") ?: return@runCatching false
+        if (!DebugQaLifecyclePolicy.isExportableTerminalState(state)) return@runCatching false
+        if (candidate.strictString("reason").isNullOrBlank()) return@runCatching false
+        val mode = candidate.strictString("mode") ?: return@runCatching false
+        val preRunTerminal = candidate.strictBoolean("pre_run_terminal") ?: return@runCatching false
+        val repetitionsRequested = candidate.strictInt("repetitions_requested") ?: return@runCatching false
+        val repetitionsCompleted = candidate.strictInt("repetitions_completed") ?: return@runCatching false
+        val runsArray = candidate.strictArray("runs") ?: return@runCatching false
+        val runObjects = runsArray.map { (it as? JsonObject) ?: return@runCatching false }
+
+        when (state) {
+            "PASS" -> {
+                if (preRunTerminal) return@runCatching false
+                if (mode != DebugQaMode.SIX_KEY.code) return@runCatching false
+                if (repetitionsRequested != DebugQaBatchPolicy.REPETITIONS) return@runCatching false
+                if (repetitionsCompleted != DebugQaBatchPolicy.REPETITIONS) return@runCatching false
+                if (runObjects.size != DebugQaBatchPolicy.REPETITIONS) return@runCatching false
+                if (!validateDistinctOrderedRuns(runObjects, expectedBatchId, expectedSourceCommit)) return@runCatching false
+                runObjects.all { isValidCanonicalPassRun(it, expectedBatchId, expectedSourceCommit) }
+            }
+            "DIAGNOSTIC_COMPLETE" -> {
+                if (preRunTerminal) return@runCatching false
+                if (mode != DebugQaMode.STRUCTURE.code) return@runCatching false
+                if (repetitionsRequested != 1) return@runCatching false
+                if (repetitionsCompleted != 0) return@runCatching false
+                if (runObjects.size != 1) return@runCatching false
+                if (!validateDistinctOrderedRuns(runObjects, expectedBatchId, expectedSourceCommit)) return@runCatching false
+                isValidCanonicalDiagnosticRun(runObjects[0], expectedBatchId, expectedSourceCommit)
+            }
+            else -> {
+                val allowedModes = if (preRunTerminal) {
+                    setOf(DebugQaMode.SIX_KEY.code, DebugQaMode.STRUCTURE.code, "unknown")
+                } else {
+                    setOf(DebugQaMode.SIX_KEY.code, DebugQaMode.STRUCTURE.code)
+                }
+                if (mode !in allowedModes) return@runCatching false
+                val expectedReq = when (mode) {
+                    DebugQaMode.SIX_KEY.code -> DebugQaBatchPolicy.REPETITIONS
+                    DebugQaMode.STRUCTURE.code -> 1
+                    else -> 0
+                }
+                if (repetitionsRequested != expectedReq) return@runCatching false
+                if (preRunTerminal) {
+                    if (runObjects.isNotEmpty() || repetitionsCompleted != 0) return@runCatching false
+                    true
+                } else {
+                    if (runObjects.size > repetitionsRequested) return@runCatching false
+                    if (runObjects.isNotEmpty() && !validateDistinctOrderedRuns(runObjects, expectedBatchId, expectedSourceCommit)) {
+                        return@runCatching false
+                    }
+                    val observedPassCount = runObjects.count { it.strictString("outcome") == "PASS" }
+                    repetitionsCompleted == observedPassCount && repetitionsCompleted <= runObjects.size
+                }
+            }
+        }
+    }.getOrDefault(false)
 
     private fun canonicalEquivalenceKey(batch: JsonObject): List<String?> = listOf(
         batch["batch_id"]?.jsonPrimitive?.contentOrNull,

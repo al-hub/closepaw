@@ -78,8 +78,7 @@ internal object DebugQaDownloadExport {
         check(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
         check(batchId.matches(Regex("[a-f0-9-]{36}")))
         val batch = canonicalBatch ?: checkNotNull(DebugOneStopQa.batchResultById(context, batchId))
-        check(batch["batch_id"]?.jsonPrimitive?.content == batchId)
-        check(DebugQaLifecyclePolicy.isExportableTerminalState(batch["state"]?.jsonPrimitive?.content))
+        check(DebugQaCanonicalPersistence.isValidCanonicalBatch(batch, batchId, BuildConfig.CAPTURE_QA_SOURCE_SHA))
         val last = lastRun?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId }
             ?: DebugOneStopQa.lastResult(context)?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batchId }
         val bytes = buildJsonObject {

@@ -37,6 +37,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -57,14 +58,7 @@ internal object DebugQaBatchPolicy {
         }
 
     fun mayProceedAfter(result: JsonObject): Boolean =
-        result["outcome"]?.jsonPrimitive?.content == "PASS" &&
-            result["goal_verified"]?.jsonPrimitive?.content == "true" &&
-            result["completed_keys"]?.jsonPrimitive?.intOrNull == 6 &&
-            result["touch_attempts"]?.jsonPrimitive?.intOrNull == 6 &&
-            result["outcome_unknown"]?.jsonPrimitive?.content == "false" &&
-            result["final_text"]?.jsonPrimitive?.contentOrNull == "가 나 " &&
-            result["final_caret_start"]?.jsonPrimitive?.intOrNull == 4 &&
-            result["final_caret_end"]?.jsonPrimitive?.intOrNull == 4
+        DebugQaCanonicalPersistence.isVerifiedSixKeyPassRunEvidence(result)
 }
 
 internal data class DebugQaStatus(
@@ -460,9 +454,11 @@ class DebugQaRunnerService : Service() {
                     }, request, batchId, projection, run, priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
                         projectionLeaseElapsedMs = projectionLeaseElapsedMs)
                     results += result
-                    terminal = DebugQaBatchPolicy.terminalState(request.mode, result)
-                    reason = result.getValue("reason").jsonPrimitive.content
-                    if (terminal != "PASS" || index == request.mode.repetitions - 1) {
+                    val step = DebugQaCanonicalPersistence.resolveBatchStepOutcome(request.mode, index, result)
+                    terminal = step.batchState
+                    reason = (result["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                        ?.takeIf { it.isNotBlank() } ?: "unavailable"
+                    if (!step.shouldContinue) {
                         priorVerifiedBenchmarkText = null
                         break
                     }
@@ -489,6 +485,19 @@ class DebugQaRunnerService : Service() {
                     terminal = "UNKNOWN"
                     reason = "input_effect_unconfirmed"
                 }
+                // Enforce shared producer invariant before building/persisting the canonical batch:
+                // an incomplete or inconsistent PASS (including mid-batch Error/Throwable abort)
+                // is downgraded to UNKNOWN with zero replay; fatal Errors still propagate.
+                val finalized = DebugQaCanonicalPersistence.finalizeTerminalBatchState(
+                    mode = request.mode,
+                    batchId = batchId,
+                    sourceCommit = BuildConfig.CAPTURE_QA_SOURCE_SHA,
+                    candidateState = terminal,
+                    candidateReason = reason,
+                    results = results,
+                )
+                terminal = finalized.state
+                reason = finalized.reason
                 // Build immutable canonical batch result once; isolate history, latest, and export faults
                 // with disk readback verification. Never downgrade canonical PASS or claim on-disk
                 // durability when both canonical disk writes failed.
@@ -500,10 +509,14 @@ class DebugQaRunnerService : Service() {
                 val persisted = DebugOneStopQa.persistTerminalBatchAndExport(
                     applicationContext, batchId, canonicalBatch, run, results.lastOrNull(),
                 )
+                val finalState = (persisted.canonical["state"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.contentOrNull ?: terminal
+                val finalReason = (persisted.canonical["reason"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.contentOrNull ?: reason
                 val export = runCatching { DebugQaExportOutcome.valueOf(persisted.exportStatus) }
                     .getOrDefault(if (request.exportGrant == null) DebugQaExportOutcome.NOT_ENABLED else DebugQaExportOutcome.FAILED)
-                val statusStage = if (persisted.durablyPersisted) reason else "canonical_unpersisted_memory_only"
-                record(DebugQaStatus(request, terminal, statusStage, export, batchId))
+                val statusStage = if (persisted.durablyPersisted) finalReason else "canonical_unpersisted_memory_only"
+                record(DebugQaStatus(request, finalState, statusStage, export, batchId))
             }
         }
     }
