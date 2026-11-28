@@ -2045,8 +2045,7 @@ class RealSessionKeyboardRecoveryIntegrationTest {
                     override suspend fun visualKeyboard(frame: ControlFrame): VisualTargetProof =
                         makeProof(id = "vis-sw-${rc.name}-$scenario", displayGen = 9L, displayValid = { true }, session = session, at = nowMs)
                     override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
-                        val boundary = currentCoroutineContext()[AutonomousKeyboardDispatchContext]?.preTouchBoundaryRefusal
-                            ?: currentCoroutineContext()[PreTouchBoundaryGuard]?.preTouchBoundaryRefusal
+                        val boundary = GestureDispatchGate.resolveBoundaryRefusal(currentCoroutineContext())
                         assertNotNull("Boundary guard must be attached for ${rc.name}", boundary)
                         var refused: String? = null
                         val admitted = GestureDispatchGate.guardAndDispatch(
@@ -2436,7 +2435,7 @@ class RealSessionKeyboardRecoveryIntegrationTest {
                     put("steps", stepsJson)
                 },
                 AutonomousKeyboardSequenceProof("nonce-crash-k4", session.id, session.epoch, obsId, visId, proofSteps),
-                onKeyCheckpoint = { checkpoints += it },
+                onKeyCheckpoint = { checkpoints += it; true },
             )
         } catch (_: IllegalStateException) {
             crashed = true
@@ -2507,5 +2506,252 @@ class RealSessionKeyboardRecoveryIntegrationTest {
         assertEquals(true, mmRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
         assertEquals("Must NOT replay key 4 after composition/caret mismatch", listOf("ㄱ", "ㅏ", "Space", "ㄴ"), dispatched2)
         session2.end()
+    }
+
+    @Test
+    fun r2_recoveredLayoutSwitchConfirmedAt14900_normalKey1At15100Allowed_andNewRecoveryClaimDenied() = runBlocking {
+        ai.closepaw.security.ImageRevocationAuthority.grantConsent()
+        val seqLabels = listOf("ㄱ", "ㅏ", "ㄴ", "Space")
+        val sixLabels = listOf("ㄱ", "ㅏ", "Space", "ㄴ", "ㅏ", "Space")
+
+        suspend fun runPostSwitchKey1(triggerKey1Recovery: Boolean): Triple<OperationResult, SharedQaRecoveryBudget, List<String>> {
+            val session = ControlSession().apply { assertTrue(start()) }
+            var nowMs = 10_000L
+            val sharedBudget = SharedQaRecoveryBudget(maxAttempts = 3, maxElapsedMs = 15_000L, clockMs = { nowMs })
+            // Layout switch previously claimed recovery at t=10_000 and CONFIRMED at t=24_900 (+14_900ms).
+            assertTrue(sharedBudget.tryClaim())
+            assertEquals(1, sharedBudget.used)
+            nowMs = 10_000L + 15_100L // Now +15_100ms when normal Key 1 runs!
+
+            var editorText = ""
+            val dispatched = mutableListOf<String>()
+            val ledger = AutonomousSequenceLedger()
+            var proofSeq = 0
+            var key1NativeRefusals = 0
+
+            val port = object : ControlPort {
+                override val validatesAtNativeBoundary: Boolean = true
+                override val allowsAutonomousDebugKeyboardProof: Boolean = true
+                override fun session(): ControlSession = session
+                override fun beginAutonomousKeyboardSequence(sequenceNonce: String, sessionId: String, epoch: Long, totalSteps: Int) =
+                    ledger.begin(sequenceNonce, sessionId, epoch, totalSteps)
+                override fun advanceAutonomousKeyboardStep(sequenceNonce: String, completedStepIndex: Int) =
+                    ledger.advance(sequenceNonce, completedStepIndex)
+                override fun endAutonomousKeyboardSequence(sequenceNonce: String) =
+                    ledger.end(sequenceNonce)
+                override suspend fun capture(): ControlFrame = frame(hangulNodes(), ed = editor(text = editorText))
+                override suspend fun visualKeyboard(frame: ControlFrame): VisualTargetProof =
+                    makeProof(id = "vis-r2a-${++proofSeq}", displayGen = 5L, displayValid = { true }, session = session, at = nowMs)
+                override suspend fun visualKeyboardSequenceFollowUp(frame: ControlFrame, onPostCheckRefusal: (JsonObject) -> Unit): CertifiedKeyboardFrame =
+                    CertifiedKeyboardFrame(frame, visualKeyboard(frame))
+                override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
+                    val ctx = currentCoroutineContext()[AutonomousKeyboardDispatchContext]!!
+                    val boundary = GestureDispatchGate.resolveBoundaryRefusal(currentCoroutineContext())
+                    var refused: String? = null
+                    val admitted = GestureDispatchGate.guardAndDispatch(
+                        session = { session },
+                        expectedEpoch = session.epoch,
+                        active = { true },
+                        boundaryRefusal = boundary,
+                        policyRefusal = { null },
+                        onRefused = { refused = it },
+                        onMarkDispatch = {},
+                        onDispatch = {},
+                    )
+                    if (!admitted) return ControlEffect(false, false, checkNotNull(refused))
+                    if (triggerKey1Recovery && ctx.stepIndex == 0 && key1NativeRefusals++ == 0) {
+                        return ControlEffect(false, false, "display_isolated_screenshot_timeout")
+                    }
+                    assertTrue(ledger.verifyAndConsumeDispatch(ctx))
+                    dispatched += ctx.label
+                    editorText = if (ctx.label == "Space") "$editorText " else HangulKeyComposer.append(editorText, ctx.label)
+                    return ControlEffect(true, true, "gesture_completed")
+                }
+                override suspend fun apps(filter: String): JsonArray = buildJsonArray {}
+            }
+
+            val control = GenericControl(port, allowed = { true }, now = { nowMs })
+            val obs = control.observe(includeImage = true, imageScope = "keyboard", keyboardSequenceLabels = seqLabels)
+            val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+            val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val cert = control.certifiedKeyboardObservationDetailed(obsId, visId, session.epoch).certified!!
+            val nodesByLabel = seqLabels.associateWith { lbl ->
+                if (lbl == "Space") cert.frame.nodes.single { it.keyboardImageCandidate }
+                else cert.frame.nodes.single { it.keyboardKey == lbl }
+            }
+            val proofSteps = sixLabels.map { lbl ->
+                val n = nodesByLabel.getValue(lbl)
+                val crop = KeyboardImageFallbackPolicy.crop(cert.proof, KeyboardImageFallbackPolicy.bounds(n.bounds)!!)!!
+                AutonomousCertifiedKeyStep(lbl, n.id, n.keyboardImageCandidate, crop,
+                    if (n.keyboardImageCandidate) "space_glyph" else "native_structural_and_live_surface")
+            }
+            val stepsJson = JsonArray(proofSteps.map { s ->
+                buildJsonObject {
+                    put("label", s.label); put("node_id", s.nodeId)
+                    put("image_rect", JsonArray(listOf(s.crop.left, s.crop.top, s.crop.right, s.crop.bottom).map(::JsonPrimitive)))
+                }
+            })
+            val res = control.visualKeySequenceAutonomous(
+                buildJsonObject {
+                    put("session_id", session.id); put("observation_id", obsId); put("visual_id", visId)
+                    put("visual_target_confirmed", false); put("text", "가 나 "); put("reuse_key_map", false)
+                    put("steps", stepsJson)
+                },
+                AutonomousKeyboardSequenceProof("nonce-r2a-$triggerKey1Recovery", session.id, session.epoch, obsId, visId, proofSteps),
+                recoveryBudget = sharedBudget,
+                // Layout switch already confirmed -> per-action flag cleared (false), cumulative budget NOT reset!
+                initialKeyInRecovery = false,
+            )
+            session.end()
+            return Triple(res, sharedBudget, dispatched)
+        }
+
+        // 1. Normal Key 1 at +15_100ms after confirmed recovered layout switch -> ALLOWED & completes all 6 keys!
+        val (okRes, okBudget, okDisp) = runPostSwitchKey1(triggerKey1Recovery = false)
+        assertTrue("Normal Key 1 after confirmed layout switch must NOT be blocked: ${okRes.data}", okRes.success)
+        assertEquals(sixLabels, okDisp)
+        assertEquals("Cumulative shared budget must stay used=1 (never reset)", 1, okBudget.used)
+
+        // 2. If Key 1 DOES need a new recovery claim at +15_100ms -> cumulative 15s budget DENIES claim!
+        val (denyRes, denyBudget, denyDisp) = runPostSwitchKey1(triggerKey1Recovery = true)
+        assertFalse(denyRes.success)
+        assertEquals("display_isolated_screenshot_timeout", denyRes.data["reason_code"]?.jsonPrimitive?.content)
+        assertEquals("elapsed_budget",
+            denyRes.data["last_inner_recovery_decision"]!!.jsonObject["rejection_reason"]?.jsonPrimitive?.content)
+        assertEquals(emptyList<String>(), denyDisp)
+        assertEquals("Cumulative shared budget must remain used=1", 1, denyBudget.used)
+    }
+
+    @Test
+    fun r2_mandatoryPreDispatchCheckpointPersistenceFailure_failsClosedBeforeOsSubmission_key1AndKey4_andKnownSubmittedUnknown() = runBlocking {
+        ai.closepaw.security.ImageRevocationAuthority.grantConsent()
+        val seqLabels = listOf("ㄱ", "ㅏ", "ㄴ", "Space")
+        val sixLabels = listOf("ㄱ", "ㅏ", "Space", "ㄴ", "ㅏ", "Space")
+        val tempDir = java.nio.file.Files.createTempDirectory("closepaw-r2-checkpoint").toFile()
+
+        try {
+            suspend fun runRealDiskCheckpointCase(failPreDispatchAtKey: Int?, nativeSubmittedUnknownAtKey: Int? = null): Triple<OperationResult, List<String>, java.io.File> {
+                val diskFile = java.io.File(tempDir, "checkpoint-${failPreDispatchAtKey}-${nativeSubmittedUnknownAtKey}.json")
+                val session = ControlSession().apply { assertTrue(start()) }
+                var editorText = ""
+                val dispatched = mutableListOf<String>()
+                val ledger = AutonomousSequenceLedger()
+                var proofSeq = 0
+                val emittedEvents = mutableListOf<JsonObject>()
+
+                val port = object : ControlPort {
+                    override val validatesAtNativeBoundary: Boolean = true
+                    override val allowsAutonomousDebugKeyboardProof: Boolean = true
+                    override fun session(): ControlSession = session
+                    override fun beginAutonomousKeyboardSequence(sequenceNonce: String, sessionId: String, epoch: Long, totalSteps: Int) =
+                        ledger.begin(sequenceNonce, sessionId, epoch, totalSteps)
+                    override fun advanceAutonomousKeyboardStep(sequenceNonce: String, completedStepIndex: Int) =
+                        ledger.advance(sequenceNonce, completedStepIndex)
+                    override fun endAutonomousKeyboardSequence(sequenceNonce: String) =
+                        ledger.end(sequenceNonce)
+                    override suspend fun capture(): ControlFrame = frame(hangulNodes(), ed = editor(text = editorText))
+                    override suspend fun visualKeyboard(frame: ControlFrame): VisualTargetProof =
+                        makeProof(id = "vis-chk-${++proofSeq}", displayGen = 40L, displayValid = { true }, session = session)
+                    override suspend fun visualKeyboardSequenceFollowUp(frame: ControlFrame, onPostCheckRefusal: (JsonObject) -> Unit): CertifiedKeyboardFrame =
+                        CertifiedKeyboardFrame(frame, visualKeyboard(frame))
+                    override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
+                        val ctx = currentCoroutineContext()[AutonomousKeyboardDispatchContext]!!
+                        assertTrue(ledger.verifyAndConsumeDispatch(ctx))
+                        dispatched += ctx.label
+                        if (nativeSubmittedUnknownAtKey != null && ctx.stepIndex + 1 == nativeSubmittedUnknownAtKey) {
+                            return ControlEffect(true, false, "gesture_unconfirmed")
+                        }
+                        editorText = if (ctx.label == "Space") "$editorText " else HangulKeyComposer.append(editorText, ctx.label)
+                        return ControlEffect(true, true, "gesture_completed")
+                    }
+                    override suspend fun apps(filter: String): JsonArray = buildJsonArray {}
+                }
+
+                val control = GenericControl(port, allowed = { true })
+                val obs = control.observe(includeImage = true, imageScope = "keyboard", keyboardSequenceLabels = seqLabels)
+                val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+                val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+                val cert = control.certifiedKeyboardObservationDetailed(obsId, visId, session.epoch).certified!!
+                val nodesByLabel = seqLabels.associateWith { lbl ->
+                    if (lbl == "Space") cert.frame.nodes.single { it.keyboardImageCandidate }
+                    else cert.frame.nodes.single { it.keyboardKey == lbl }
+                }
+                val proofSteps = sixLabels.map { lbl ->
+                    val n = nodesByLabel.getValue(lbl)
+                    val crop = KeyboardImageFallbackPolicy.crop(cert.proof, KeyboardImageFallbackPolicy.bounds(n.bounds)!!)!!
+                    AutonomousCertifiedKeyStep(lbl, n.id, n.keyboardImageCandidate, crop,
+                        if (n.keyboardImageCandidate) "space_glyph" else "native_structural_and_live_surface")
+                }
+                val stepsJson = JsonArray(proofSteps.map { s ->
+                    buildJsonObject {
+                        put("label", s.label); put("node_id", s.nodeId)
+                        put("image_rect", JsonArray(listOf(s.crop.left, s.crop.top, s.crop.right, s.crop.bottom).map(::JsonPrimitive)))
+                    }
+                })
+                val res = control.visualKeySequenceAutonomous(
+                    buildJsonObject {
+                        put("session_id", session.id); put("observation_id", obsId); put("visual_id", visId)
+                        put("visual_target_confirmed", false); put("text", "가 나 "); put("reuse_key_map", false)
+                        put("steps", stepsJson)
+                    },
+                    AutonomousKeyboardSequenceProof("nonce-disk-$failPreDispatchAtKey-$nativeSubmittedUnknownAtKey", session.id, session.epoch, obsId, visId, proofSteps),
+                    onKeyCheckpoint = { snap ->
+                        emittedEvents += snap
+                        val event = snap["event"]?.jsonPrimitive?.contentOrNull
+                        val keyIdx = snap["pending_key_index"]?.jsonPrimitive?.intOrNull
+                        if (event == "pre_dispatch_boundary" && keyIdx == failPreDispatchAtKey) {
+                            // Simulate real disk persistence failure before OS submission!
+                            false
+                        } else {
+                            // Real disk write + readback verification
+                            runCatching {
+                                diskFile.writeText(snap.toString())
+                                val parsed = Json.parseToJsonElement(diskFile.readText()).jsonObject
+                                parsed["event"]?.jsonPrimitive?.contentOrNull == event
+                            }.getOrDefault(false)
+                        }
+                    },
+                )
+                session.end()
+                if (nativeSubmittedUnknownAtKey != null) {
+                    val unknownEvt = emittedEvents.first { it["event"]?.jsonPrimitive?.contentOrNull == "dispatched_outcome_unknown" }
+                    assertEquals(true, unknownEvt["known_submitted"]?.jsonPrimitive?.boolean)
+                    assertEquals(true, unknownEvt["outcome_unknown"]?.jsonPrimitive?.boolean)
+                    assertEquals(nativeSubmittedUnknownAtKey, unknownEvt["pending_key_index"]?.jsonPrimitive?.int)
+                }
+                return Triple(res, dispatched, diskFile)
+            }
+
+            // 1. Key 1 mandatory pre-dispatch disk write fails -> ZERO OS submissions!
+            val (k1Res, k1Disp, _) = runRealDiskCheckpointCase(failPreDispatchAtKey = 1)
+            assertFalse(k1Res.success)
+            assertEquals("pre_dispatch_checkpoint_write_failed", k1Res.data["reason_code"]?.jsonPrimitive?.content)
+            assertEquals(false, k1Res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(false, k1Res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals("not_dispatched", k1Res.data["pending_step_state"]?.jsonPrimitive?.content)
+            assertEquals(emptyList<String>(), k1Disp)
+
+            // 2. Keys 1..3 durably persisted on disk; Key 4 mandatory pre-dispatch disk write fails -> ZERO Key 4 submission!
+            val (k4Res, k4Disp, k4File) = runRealDiskCheckpointCase(failPreDispatchAtKey = 4)
+            assertFalse(k4Res.success)
+            assertEquals("pre_dispatch_checkpoint_write_failed", k4Res.data["reason_code"]?.jsonPrimitive?.content)
+            assertEquals(3, k4Res.data["completed_keys"]?.jsonPrimitive?.int)
+            assertEquals(false, k4Res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals("not_dispatched", k4Res.data["pending_step_state"]?.jsonPrimitive?.content)
+            assertEquals(4, k4Res.data["pending_key_index"]?.jsonPrimitive?.int)
+            assertEquals("ZERO OS submission for Key 4 when durable pre-dispatch checkpoint fails", listOf("ㄱ", "ㅏ", "Space"), k4Disp)
+            val diskAfterK4 = Json.parseToJsonElement(k4File.readText()).jsonObject
+            assertEquals(3, diskAfterK4["last_confirmed_key"]?.jsonPrimitive?.int)
+            assertEquals("not_dispatched", diskAfterK4["pending_step_state"]?.jsonPrimitive?.content)
+
+            // 3. Key 4 native confirms submission (attempted=true) with unknown outcome -> known_submitted=true, ZERO replay!
+            val (unkRes, unkDisp, _) = runRealDiskCheckpointCase(failPreDispatchAtKey = null, nativeSubmittedUnknownAtKey = 4)
+            assertFalse(unkRes.success)
+            assertEquals(true, unkRes.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(true, unkRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(listOf("ㄱ", "ㅏ", "Space", "ㄴ"), unkDisp)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

@@ -1,5 +1,7 @@
 package ai.closepaw.chatgpt.control
 
+import kotlin.coroutines.CoroutineContext
+
 /**
  * Two-stage pre-touch safety gate evaluated inside the dispatch continuation:
  * 1. Pre-Binder fail-fast in-memory check (zero OS/Binder calls when already refused).
@@ -16,6 +18,14 @@ internal object GestureDispatchGate {
         "screen_share_revoked",
         "keyboard_sequence_window_recheck_consent_changed",
     )
+
+    /**
+     * Resolves the active pre-touch boundary refusal hook from either the visual_key
+     * autonomous dispatch context or the semantic key PreTouchBoundaryGuard context.
+     */
+    fun resolveBoundaryRefusal(context: CoroutineContext): (() -> String?)? =
+        context[AutonomousKeyboardDispatchContext]?.preTouchBoundaryRefusal
+            ?: context[PreTouchBoundaryGuard]?.preTouchBoundaryRefusal
 
     fun refusal(session: ControlSession?, expectedEpoch: Long, active: Boolean): String? = when {
         !active -> "gesture_cancelled_before_dispatch"

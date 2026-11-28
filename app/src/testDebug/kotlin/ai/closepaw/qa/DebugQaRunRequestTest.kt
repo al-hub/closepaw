@@ -322,4 +322,161 @@ class DebugQaRunRequestTest {
         assertEquals(DebugQaStorageStatus.SAVED, recovered.latestStatus)
         assertEquals("SAVED", recovered.exportStatus)
     }
+
+    @Test fun r2_canonicalBatchIdConflictDetection_readbackVerification_postCrashDurability_allFaults_andRealStageTimings() {
+        val batchA = "22222222-3333-4444-5555-666666666666"
+        val batchOther = "99999999-3333-4444-5555-666666666666"
+        val sha = "abc123commit"
+
+        fun makeBatch(id: String, state: String, reason: String = "six_physical_keys_editor_and_caret_confirmed") = buildJsonObject {
+            put("batch_id", id)
+            put("source_commit", sha)
+            put("state", state)
+            put("reason", reason)
+            put("repetitions_completed", if (state == "PASS") 3 else 0)
+        }
+
+        val passA = makeBatch(batchA, "PASS")
+        val blockedA = makeBatch(batchA, "BLOCKED", "some_failure")
+        val passOther = makeBatch(batchOther, "PASS")
+
+        // 1. History-only recovery when latest is missing or belongs to another/stale batch (NO cross-batch promotion!)
+        val histOnly = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchA, sha, historyCopy = passA, latestCopy = passOther)
+        assertTrue(histOnly is DebugQaCanonicalPersistence.CanonicalBatchLookup.Found)
+        val histFound = histOnly as DebugQaCanonicalPersistence.CanonicalBatchLookup.Found
+        assertEquals("history", histFound.source)
+        assertTrue(histFound.historyValid)
+        assertFalse(histFound.latestValid)
+        assertEquals(batchA, histFound.batch["batch_id"]?.jsonPrimitive?.content)
+
+        // 2. Latest-only recovery when history is missing
+        val latestOnly = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchA, sha, historyCopy = null, latestCopy = passA)
+        assertTrue(latestOnly is DebugQaCanonicalPersistence.CanonicalBatchLookup.Found)
+        assertEquals("latest", (latestOnly as DebugQaCanonicalPersistence.CanonicalBatchLookup.Found).source)
+
+        // 3. Cross-batch / stale latest with missing history -> Missing (NEVER promote another batch!)
+        val staleOnly = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchA, sha, historyCopy = null, latestCopy = passOther)
+        assertTrue(staleOnly is DebugQaCanonicalPersistence.CanonicalBatchLookup.Missing)
+
+        // 4. Conflicting same-ID terminal copies (history=PASS vs latest=BLOCKED) -> FAIL CLOSED Conflict!
+        val conflict = DebugQaCanonicalPersistence.resolveCanonicalBatchById(batchA, sha, historyCopy = passA, latestCopy = blockedA)
+        assertTrue(conflict is DebugQaCanonicalPersistence.CanonicalBatchLookup.Conflict)
+        val postCrashConflict = DebugQaCanonicalPersistence.resolvePostCrashStatus("PASS", "six_physical_keys_editor_and_caret_confirmed", batchA, conflict)
+        assertEquals("UNKNOWN", postCrashConflict.state)
+        assertEquals("conflicting_canonical_batch_copies", postCrashConflict.stage)
+        assertFalse(postCrashConflict.durableBatchVerified)
+
+        // 5. Readback verification failure marks write FAILED even if writer did not throw!
+        val readbackFail = DebugQaCanonicalPersistence.persistBatchAndExport(
+            canonicalBatch = passA,
+            writeHistory = { /* silent corruption */ },
+            writeLatest = { /* ok */ },
+            exportEnabled = false,
+            exportBatch = { "NOT_ENABLED" },
+            verifyHistory = { false },
+            verifyLatest = { true },
+        )
+        assertEquals(DebugQaStorageStatus.FAILED, readbackFail.historyStatus)
+        assertEquals(DebugQaStorageStatus.SAVED, readbackFail.latestStatus)
+        assertTrue(readbackFail.durablyPersisted)
+
+        // 6. BOTH history AND latest fail -> durablyPersisted=false, MEMORY_ONLY_UNPERSISTED;
+        //    live in-memory storage repair allowed while process alive, ZERO replay;
+        //    if process dies (even if runner-status says PASS or RUNNING!) -> post-crash UNKNOWN/INTERRUPTED, NEVER PASS!
+        val bothFail = DebugQaCanonicalPersistence.persistBatchAndExport(
+            canonicalBatch = passA,
+            writeHistory = { throw java.io.IOException("history_io_err") },
+            writeLatest = { throw java.io.IOException("latest_io_err") },
+            exportEnabled = true,
+            exportBatch = { throw java.io.IOException("export_io_err") },
+        )
+        assertFalse(bothFail.durablyPersisted)
+        assertEquals("PASS", bothFail.batchWithPersistence["state"]?.jsonPrimitive?.content)
+        val pBlock = bothFail.batchWithPersistence["persistence"]!!.let { it as kotlinx.serialization.json.JsonObject }
+        assertEquals(false, pBlock["canonical_durably_persisted"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("MEMORY_ONLY_UNPERSISTED", pBlock["durability_state"]?.jsonPrimitive?.content)
+        assertEquals(false, pBlock["disk_recovery_available"]?.jsonPrimitive?.booleanOrNull)
+
+        // Post-crash when both disk writes failed:
+        // (a) Crash AFTER runner-status.json wrote PASS -> MUST NOT claim durable PASS from metadata alone!
+        val crashAfterStatusPass = DebugQaCanonicalPersistence.resolvePostCrashStatus(
+            runnerStatusState = "PASS",
+            runnerStatusStage = "canonical_unpersisted_memory_only",
+            runnerBatchId = batchA,
+            lookup = DebugQaCanonicalPersistence.CanonicalBatchLookup.Missing,
+        )
+        assertEquals("UNKNOWN", crashAfterStatusPass.state)
+        assertEquals("canonical_batch_unpersisted_no_replay", crashAfterStatusPass.stage)
+        assertFalse(crashAfterStatusPass.durableBatchVerified)
+
+        // (b) Crash BEFORE runner-status.json wrote terminal state (still RUNNING) -> INTERRUPTED / no_automatic_replay!
+        val crashBeforeStatus = DebugQaCanonicalPersistence.resolvePostCrashStatus(
+            runnerStatusState = "RUNNING",
+            runnerStatusStage = "key_6_confirmed",
+            runnerBatchId = batchA,
+            lookup = DebugQaCanonicalPersistence.CanonicalBatchLookup.Missing,
+        )
+        assertEquals("INTERRUPTED", crashBeforeStatus.state)
+        assertEquals("no_automatic_replay", crashBeforeStatus.stage)
+        assertFalse(crashBeforeStatus.durableBatchVerified)
+
+        // (c) Crash while RUNNING, but history-only canonical PASS succeeded on disk -> recovers canonical PASS!
+        val crashWithHistoryPass = DebugQaCanonicalPersistence.resolvePostCrashStatus(
+            runnerStatusState = "RUNNING",
+            runnerStatusStage = "key_6_confirmed",
+            runnerBatchId = batchA,
+            lookup = histOnly,
+        )
+        assertEquals("PASS", crashWithHistoryPass.state)
+        assertTrue(crashWithHistoryPass.durableBatchVerified)
+
+        // (d) Live in-memory storage repair before crash transitions MEMORY_ONLY -> DURABLE_ON_DISK with ZERO replay!
+        val memRepair = DebugQaCanonicalPersistence.recoverBatchStorageAndExport(
+            canonicalBatch = bothFail.canonical,
+            recoverHistory = true,
+            recoverLatest = true,
+            recoverExport = true,
+            writeHistory = { /* now succeeds */ },
+            writeLatest = { /* now succeeds */ },
+            exportBatch = { "SAVED" },
+            verifyHistory = { true },
+            verifyLatest = { true },
+            alreadyDurableOnDisk = false,
+        )
+        assertTrue(memRepair.durablyPersisted)
+        assertEquals(DebugQaStorageStatus.SAVED, memRepair.historyStatus)
+        assertEquals(DebugQaStorageStatus.SAVED, memRepair.latestStatus)
+        assertEquals("SAVED", memRepair.exportStatus)
+
+        // 7. Real monotonic per-stage timings (including partial/failure stages & negative clamping)
+        val fullTimings = DebugQaStageTimings(
+            projectionLeaseElapsedMs = 310L,
+            awaitChromeElapsedMs = 820L,
+            chromePrepareElapsedMs = 1_450L,
+            sixKeySequenceElapsedMs = 4_200L,
+            recoveryElapsedMs = 550L,
+            totalRunElapsedMs = 6_900L,
+            batchElapsedMs = 7_500L,
+        ).json()
+        assertEquals(310L, fullTimings["projection_lease_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(820L, fullTimings["await_chrome_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(1_450L, fullTimings["chrome_prepare_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(4_200L, fullTimings["six_key_sequence_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(550L, fullTimings["recovery_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(6_900L, fullTimings["total_run_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(7_500L, fullTimings["batch_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+
+        val partialFailureTimings = DebugQaStageTimings(
+            projectionLeaseElapsedMs = -5L,
+            awaitChromeElapsedMs = 60_000L,
+            chromePrepareElapsedMs = null,
+            sixKeySequenceElapsedMs = null,
+            recoveryElapsedMs = null,
+            totalRunElapsedMs = 60_020L,
+        ).json()
+        assertEquals(0L, partialFailureTimings["projection_lease_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertEquals(60_000L, partialFailureTimings["await_chrome_elapsed_ms"]?.jsonPrimitive?.content?.toLong())
+        assertNull(partialFailureTimings["chrome_prepare_elapsed_ms"])
+        assertNull(partialFailureTimings["six_key_sequence_elapsed_ms"])
+    }
 }

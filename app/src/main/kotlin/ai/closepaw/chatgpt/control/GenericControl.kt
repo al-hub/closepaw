@@ -456,7 +456,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         recoveryBudget: SharedQaRecoveryBudget? = null,
         deadlineExpired: () -> Boolean = { false },
         initialKeyInRecovery: Boolean = false,
-        onKeyCheckpoint: ((JsonObject) -> Unit)? = null,
+        onKeyCheckpoint: ((JsonObject) -> Boolean)? = null,
     ): OperationResult = visualKeySequenceInternal(
         input,
         expectedEpoch,
@@ -519,7 +519,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             session.id == input["session_id"]?.jsonPrimitive?.contentOrNull && session.epoch == anchorEpoch
         val consent = ai.closepaw.security.ImageRevocationAuthority.currentEpoch
         fun sameImageConsent() = ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consent
-        val switchInRecovery = inRecovery || recoveryBudget?.isEpisodeStarted() == true
+        // Strict per-action recovery flag: never infer from cumulative budget episode start alone.
+        val switchInRecovery = inRecovery
         val nativeBoundaryRefusal: () -> String? = {
             when {
                 !sessionCurrent() -> "control_session_changed_observe_again"
@@ -692,7 +693,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             session.id == input["session_id"]?.jsonPrimitive?.contentOrNull && session.epoch == anchorEpoch
         val consent = ai.closepaw.security.ImageRevocationAuthority.currentEpoch
         fun sameImageConsent() = ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consent
-        val switchInRecovery = inRecovery || recoveryBudget?.isEpisodeStarted() == true
+        // Strict per-action recovery flag: never infer from cumulative budget episode start alone.
+        val switchInRecovery = inRecovery
         val nativeBoundaryRefusal: () -> String? = {
             when {
                 !sessionCurrent() -> "control_session_changed_observe_again"
@@ -747,7 +749,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         externalRecoveryBudget: SharedQaRecoveryBudget? = null,
         deadlineExpired: () -> Boolean = { false },
         initialKeyInRecovery: Boolean = false,
-        onKeyCheckpoint: ((JsonObject) -> Unit)? = null,
+        onKeyCheckpoint: ((JsonObject) -> Boolean)? = null,
     ): OperationResult {
         val autonomous = autonomousProof != null
         val externalVisualReviewConfirmed = !autonomous &&
@@ -801,15 +803,17 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             keyIdx: Int?,
             event: String,
             outcomeUnknown: Boolean = false,
-        ) {
-            val sink = onKeyCheckpoint ?: return
+            knownSubmitted: Boolean = false,
+        ): Boolean {
+            val sink = onKeyCheckpoint ?: return true
             val nowNs = System.nanoTime()
-            sink(buildJsonObject {
+            return sink(buildJsonObject {
                 put("event", sanitizeReasonCode(event))
                 put("last_confirmed_key", confirmed)
                 keyIdx?.let { put("pending_key_index", it) }
                 put("pending_step_state", stepState.code)
                 put("outcome_unknown", outcomeUnknown)
+                put("known_submitted", knownSubmitted)
                 put("recovery_attempts", externalRecoveryBudget?.used ?: sharedRecoveryBudget?.used ?: 0)
                 put("recovery_elapsed_ms", externalRecoveryBudget?.elapsedMs() ?: 0L)
                 firstErrorCode?.let { put("first_error_code", it) }
@@ -1495,9 +1499,10 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             pendingStepState = PendingKeyStepState.NOT_DISPATCHED
             pendingKeyIndex = index + 1
             stepStartedNs = System.nanoTime()
-            // Preserve active external recovery state (e.g. QA recovered before dispatching key 1)
-            // through the native pre-touch boundary; clear naturally on key 2 after key 1 confirms.
-            var pendingKeyInRecovery = index == 0 && (initialKeyInRecovery || externalRecoveryBudget?.isEpisodeStarted() == true)
+            // Preserve explicit per-action external recovery flag for Key 1 only;
+            // never infer from cumulative budget episode start alone after a prior
+            // recovered action (e.g. layout switch) already confirmed.
+            var pendingKeyInRecovery = index == 0 && initialKeyInRecovery
             var touchCrop = step.crop
             var followUpAttempt = 0
             var recheckOf: InvalidatedDisplayProof? = null
@@ -1746,14 +1751,20 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 } else {
                     KeyboardWindowTrace(index + 1, followUpAttempt, reuseMaps)
                 }
-                // Durable crash-safe boundary BEFORE OS dispatch: if the process dies during
-                // native dispatch, disk state already records DISPATCHED_UNCONFIRMED (UNKNOWN, no replay).
-                emitKeyCheckpoint(
+                // Mandatory durable crash-safe boundary BEFORE OS dispatch: fail closed with
+                // ZERO OS submission if the write-ahead UNKNOWN checkpoint cannot be durably persisted.
+                val durableBoundarySaved = emitKeyCheckpoint(
                     PendingKeyStepState.DISPATCHED_UNCONFIRMED,
                     index + 1,
                     "pre_dispatch_boundary",
                     outcomeUnknown = true,
+                    knownSubmitted = false,
                 )
+                if (!durableBoundarySaved) {
+                    pendingStepState = PendingKeyStepState.NOT_DISPATCHED
+                    recordAttemptFailure("pre_dispatch_checkpoint", index + 1, followUpAttempt, "pre_dispatch_checkpoint_write_failed")
+                    return stop("pre_dispatch_checkpoint_write_failed", unknown = false)
+                }
                 val dispatchStartedNs = System.nanoTime()
                 val result = try {
                     kotlinx.coroutines.withContext(dispatchContext) {
@@ -1933,8 +1944,19 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                                 confirmsPending(it)
                         }
                     } else null
-                    if (verified == null) return stop(reason, unknown = attempted != false || unknown != false || !sessionCurrent() && touched,
-                        visualSourceFailure = sourceFailure)
+                    if (verified == null) {
+                        if (attempted == true) {
+                            emitKeyCheckpoint(
+                                PendingKeyStepState.DISPATCHED_UNCONFIRMED,
+                                index + 1,
+                                "dispatched_outcome_unknown",
+                                outcomeUnknown = true,
+                                knownSubmitted = true,
+                            )
+                        }
+                        return stop(reason, unknown = attempted != false || unknown != false || !sessionCurrent() && touched,
+                            visualSourceFailure = sourceFailure)
+                    }
                     resolvedAcknowledgements++
                     usedFallback = true
                     publish(verified)
@@ -1948,7 +1970,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 checkpoint(confirmedFrame)
                 confirmed++
                 pendingStepState = PendingKeyStepState.CONFIRMED
-                emitKeyCheckpoint(PendingKeyStepState.CONFIRMED, index + 1, "key_confirmed", outcomeUnknown = false)
+                emitKeyCheckpoint(PendingKeyStepState.CONFIRMED, index + 1, "key_confirmed", outcomeUnknown = false, knownSubmitted = true)
                 if (autonomousProof != null) {
                     port.advanceAutonomousKeyboardStep(autonomousProof.nonce, index)
                 }

@@ -142,18 +142,16 @@ internal object DebugQaRunnerStatusStore {
         val request = DebugQaRunRequest(mode, id = fields.getValue("request_id").jsonPrimitive.content)
         val batch = fields["batch_id"]?.jsonPrimitive?.content
         val state = fields.getValue("state").jsonPrimitive.content
-        if (state == "RUNNING" || state == "WAITING") {
-            val terminalBatch = DebugOneStopQa.lastBatchResult(context)
-                ?.takeIf { it["batch_id"]?.jsonPrimitive?.content == batch && batch != null }
-            val savedState = terminalBatch?.get("state")?.jsonPrimitive?.content
-            if (savedState != null && savedState != "IN_PROGRESS") {
-                return@runCatching DebugQaStatus(request, savedState, "export_status_unavailable", batchId = batch).description()
-            }
-            return@runCatching DebugQaStatus(request, "INTERRUPTED", "no_automatic_replay", batchId = batch).description()
-        }
-        DebugQaStatus(request, state, fields.getValue("stage").jsonPrimitive.content,
-            fields["export"]?.jsonPrimitive?.content?.let(DebugQaExportOutcome::valueOf),
-            batch).description()
+        val stage = fields.getValue("stage").jsonPrimitive.content
+        // Always cross-check disk canonical batch by exact batch_id (history + latest with conflict detection).
+        // Never claim durable PASS from runner-status.json metadata alone if canonical batch is missing/conflicting.
+        val lookup = batch?.let { DebugOneStopQa.resolveCanonicalBatchById(context, it) }
+            ?: DebugQaCanonicalPersistence.CanonicalBatchLookup.Missing
+        val resolved = DebugQaCanonicalPersistence.resolvePostCrashStatus(state, stage, batch, lookup)
+        val export = if (resolved.durableBatchVerified) {
+            fields["export"]?.jsonPrimitive?.content?.let(DebugQaExportOutcome::valueOf)
+        } else null
+        DebugQaStatus(request, resolved.state, resolved.stage, export, batch).description()
     }.getOrDefault("QA result: unavailable")
 
     fun clear() { status.value = null }
@@ -415,10 +413,17 @@ class DebugQaRunnerService : Service() {
                 delay(1_000L)
             }
         }
+        val batchStartedMs = SystemClock.elapsedRealtime()
+        var projectionLeaseElapsedMs: Long? = null
         fun save(state: String, reason: String) =
-            DebugOneStopQa.saveBatch(applicationContext, batchId, state, reason, results, run)
+            DebugOneStopQa.saveBatch(
+                applicationContext, batchId, state, reason, results, run,
+                projectionLeaseElapsedMs = projectionLeaseElapsedMs,
+                batchElapsedMs = (SystemClock.elapsedRealtime() - batchStartedMs).coerceAtLeast(0L),
+            )
         try {
             runCatching { save("IN_PROGRESS", "projection_starting") }
+            val leaseWaitStarted = SystemClock.elapsedRealtime()
             val projection = withTimeoutOrNull(DebugQaTimeoutBudgets.PROJECTION_LEASE_MS) {
                 var lease = ProjectionImageTransport.active()?.takeIf { it.screenObservationAllowed() }
                 while (gate.generation == run.projectionGeneration && lease == null) {
@@ -427,6 +432,7 @@ class DebugQaRunnerService : Service() {
                 }
                 lease?.takeIf { gate.generation == run.projectionGeneration }
             }
+            projectionLeaseElapsedMs = (SystemClock.elapsedRealtime() - leaseWaitStarted).coerceAtLeast(0L)
             if (projection == null) {
                 terminal = "BLOCKED"
                 reason = "android_observation_approval_unavailable"
@@ -451,7 +457,8 @@ class DebugQaRunnerService : Service() {
                                         error = hasError))
                             }
                         }
-                    }, request, batchId, projection, run, priorVerifiedBenchmarkText = priorVerifiedBenchmarkText)
+                    }, request, batchId, projection, run, priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
+                        projectionLeaseElapsedMs = projectionLeaseElapsedMs)
                     results += result
                     terminal = DebugQaBatchPolicy.terminalState(request.mode, result)
                     reason = result.getValue("reason").jsonPrimitive.content
@@ -483,19 +490,20 @@ class DebugQaRunnerService : Service() {
                     reason = "input_effect_unconfirmed"
                 }
                 // Build immutable canonical batch result once; isolate history, latest, and export faults
-                // so persistence/export errors never downgrade canonical PASS or trigger input replay.
+                // with disk readback verification. Never downgrade canonical PASS or claim on-disk
+                // durability when both canonical disk writes failed.
                 val canonicalBatch = DebugOneStopQa.buildBatchSnapshot(
                     applicationContext, batchId, terminal, reason, results, run,
+                    projectionLeaseElapsedMs = projectionLeaseElapsedMs,
+                    batchElapsedMs = (SystemClock.elapsedRealtime() - batchStartedMs).coerceAtLeast(0L),
                 )
                 val persisted = DebugOneStopQa.persistTerminalBatchAndExport(
                     applicationContext, batchId, canonicalBatch, run, results.lastOrNull(),
                 )
                 val export = runCatching { DebugQaExportOutcome.valueOf(persisted.exportStatus) }
                     .getOrDefault(if (request.exportGrant == null) DebugQaExportOutcome.NOT_ENABLED else DebugQaExportOutcome.FAILED)
-                val storageSaved = persisted.historyStatus == DebugQaStorageStatus.SAVED ||
-                    persisted.latestStatus == DebugQaStorageStatus.SAVED
-                record(DebugQaStatus(request, terminal, if (storageSaved) reason else "qa_checkpoint_write_failed",
-                    export, batchId))
+                val statusStage = if (persisted.durablyPersisted) reason else "canonical_unpersisted_memory_only"
+                record(DebugQaStatus(request, terminal, statusStage, export, batchId))
             }
         }
     }

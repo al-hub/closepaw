@@ -135,6 +135,30 @@ internal object DebugQaTimeoutBudgets {
 }
 
 /**
+ * Actual monotonic per-stage elapsed durations recorded for diagnostics alongside
+ * fixed [DebugQaTimeoutBudgets] limits. Never extends any timeout or adds a batch deadline.
+ */
+internal data class DebugQaStageTimings(
+    val projectionLeaseElapsedMs: Long? = null,
+    val awaitChromeElapsedMs: Long? = null,
+    val chromePrepareElapsedMs: Long? = null,
+    val sixKeySequenceElapsedMs: Long? = null,
+    val recoveryElapsedMs: Long? = null,
+    val totalRunElapsedMs: Long? = null,
+    val batchElapsedMs: Long? = null,
+) {
+    fun json(): JsonObject = buildJsonObject {
+        projectionLeaseElapsedMs?.let { put("projection_lease_elapsed_ms", it.coerceAtLeast(0L)) }
+        awaitChromeElapsedMs?.let { put("await_chrome_elapsed_ms", it.coerceAtLeast(0L)) }
+        chromePrepareElapsedMs?.let { put("chrome_prepare_elapsed_ms", it.coerceAtLeast(0L)) }
+        sixKeySequenceElapsedMs?.let { put("six_key_sequence_elapsed_ms", it.coerceAtLeast(0L)) }
+        recoveryElapsedMs?.let { put("recovery_elapsed_ms", it.coerceAtLeast(0L)) }
+        totalRunElapsedMs?.let { put("total_run_elapsed_ms", it.coerceAtLeast(0L)) }
+        batchElapsedMs?.let { put("batch_elapsed_ms", it.coerceAtLeast(0L)) }
+    }
+}
+
+/**
  * Strict redaction contract for per-key engine checkpoints persisted during
  * six-key sequence execution. Never admits raw screen text, proof IDs, pixels,
  * coordinates, URLs, or arbitrary error messages.
@@ -152,6 +176,7 @@ internal object DebugQaEngineCheckpointPolicy {
             put("pending_step_state", DebugQaLifecyclePolicy.safeCode(it))
         }
         raw["outcome_unknown"]?.jsonPrimitive?.booleanOrNull?.let { put("outcome_unknown", it) }
+        raw["known_submitted"]?.jsonPrimitive?.booleanOrNull?.let { put("known_submitted", it) }
         raw["recovery_attempts"]?.jsonPrimitive?.intOrNull?.takeIf { it >= 0 }?.let {
             put("recovery_attempts", it)
         }
@@ -181,24 +206,49 @@ internal object DebugQaEngineCheckpointPolicy {
 internal enum class DebugQaStorageStatus { SAVED, FAILED, SKIPPED }
 
 /**
- * Pure-JVM persistence/export separation coordinator.
+ * Pure-JVM persistence/export separation & crash-durability coordinator.
  *
  * Guarantees:
  * - An immutable linearized canonical run/batch outcome (e.g. PASS) is NEVER downgraded
  *   or mutated when history, latest, live-state, or Downloads export storage fails.
- * - History, latest, and export writes are independently fault-isolated and reported
- *   under a separate `persistence` status object.
- * - Storage-only recovery replays ONLY missing/failed storage/export writes from the
- *   immutable canonical record with ZERO input execution and ZERO key replay.
+ * - History, latest, and export writes are independently fault-isolated, readback-verified,
+ *   and reported under a separate `persistence` status object with explicit durability state.
+ * - Exact batch-ID lookup detects stale/cross-batch latest copies and fails closed on
+ *   conflicting same-ID terminal copies.
+ * - Post-crash resolution NEVER claims durable PASS from runner-status metadata alone:
+ *   if both canonical disk writes failed and the process died, post-crash state is UNKNOWN
+ *   or INTERRUPTED with ZERO automatic replay.
+ * - Storage-only recovery replays ONLY missing/failed storage/export writes from an
+ *   authoritative canonical record (disk-verified or live in-memory) with ZERO input replay.
  */
 internal object DebugQaCanonicalPersistence {
+    internal sealed class CanonicalBatchLookup {
+        data class Found(
+            val batch: JsonObject,
+            val source: String,
+            val historyValid: Boolean,
+            val latestValid: Boolean,
+        ) : CanonicalBatchLookup()
+        data class Conflict(val reason: String) : CanonicalBatchLookup()
+        data object Missing : CanonicalBatchLookup()
+    }
+
+    internal data class PostCrashResolution(
+        val state: String,
+        val stage: String,
+        val durableBatchVerified: Boolean,
+    )
+
     internal data class RunResult(
         val canonical: JsonObject,
         val resultWithPersistence: JsonObject,
         val historyStatus: DebugQaStorageStatus,
         val latestStatus: DebugQaStorageStatus,
         val liveStatus: DebugQaStorageStatus,
-    )
+    ) {
+        val durablyPersisted: Boolean
+            get() = historyStatus == DebugQaStorageStatus.SAVED || latestStatus == DebugQaStorageStatus.SAVED
+    }
 
     internal data class BatchResult(
         val canonical: JsonObject,
@@ -206,7 +256,10 @@ internal object DebugQaCanonicalPersistence {
         val historyStatus: DebugQaStorageStatus,
         val latestStatus: DebugQaStorageStatus,
         val exportStatus: String,
-    )
+    ) {
+        val durablyPersisted: Boolean
+            get() = historyStatus == DebugQaStorageStatus.SAVED || latestStatus == DebugQaStorageStatus.SAVED
+    }
 
     private fun withPersistenceBlock(base: JsonObject, persistence: JsonObject): JsonObject = buildJsonObject {
         for ((k, v) in base) {
@@ -215,24 +268,125 @@ internal object DebugQaCanonicalPersistence {
         put("persistence", persistence)
     }
 
+    private fun writeAndVerify(
+        snapshot: JsonObject,
+        writer: (JsonObject) -> Unit,
+        verifier: ((JsonObject) -> Boolean)?,
+    ): DebugQaStorageStatus = if (runCatching {
+        writer(snapshot)
+        verifier == null || verifier(snapshot)
+    }.getOrDefault(false)) DebugQaStorageStatus.SAVED else DebugQaStorageStatus.FAILED
+
+    fun isValidCanonicalBatch(
+        candidate: JsonObject?,
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+    ): Boolean {
+        if (candidate == null) return false
+        if (candidate["batch_id"]?.jsonPrimitive?.contentOrNull != expectedBatchId) return false
+        if (candidate["source_commit"]?.jsonPrimitive?.contentOrNull != expectedSourceCommit) return false
+        return DebugQaLifecyclePolicy.isExportableTerminalState(candidate["state"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    private fun canonicalEquivalenceKey(batch: JsonObject): List<String?> = listOf(
+        batch["batch_id"]?.jsonPrimitive?.contentOrNull,
+        batch["source_commit"]?.jsonPrimitive?.contentOrNull,
+        batch["state"]?.jsonPrimitive?.contentOrNull,
+        batch["reason"]?.jsonPrimitive?.contentOrNull,
+        batch["repetitions_completed"]?.jsonPrimitive?.contentOrNull,
+        batch["runs"]?.toString(),
+    )
+
+    /**
+     * Exact batch-ID canonical lookup across history and latest copies.
+     * - Rejects stale/cross-batch copies (wrong batch_id, wrong source_commit, non-terminal).
+     * - Fails closed with [CanonicalBatchLookup.Conflict] if history and latest disagree
+     *   for the same batch ID.
+     * - Supports history-only recovery when latest is missing/stale/corrupt, and latest-only
+     *   recovery when history is missing/corrupt.
+     */
+    fun resolveCanonicalBatchById(
+        expectedBatchId: String,
+        expectedSourceCommit: String,
+        historyCopy: JsonObject?,
+        latestCopy: JsonObject?,
+    ): CanonicalBatchLookup {
+        if (!expectedBatchId.matches(Regex("[a-f0-9-]{36}"))) return CanonicalBatchLookup.Missing
+        val hValid = isValidCanonicalBatch(historyCopy, expectedBatchId, expectedSourceCommit)
+        val lValid = isValidCanonicalBatch(latestCopy, expectedBatchId, expectedSourceCommit)
+        return when {
+            hValid && lValid -> {
+                if (canonicalEquivalenceKey(historyCopy!!) != canonicalEquivalenceKey(latestCopy!!)) {
+                    CanonicalBatchLookup.Conflict("conflicting_canonical_batch_copies")
+                } else {
+                    CanonicalBatchLookup.Found(historyCopy, source = "history", historyValid = true, latestValid = true)
+                }
+            }
+            hValid -> CanonicalBatchLookup.Found(historyCopy!!, source = "history", historyValid = true, latestValid = false)
+            lValid -> CanonicalBatchLookup.Found(latestCopy!!, source = "latest", historyValid = false, latestValid = true)
+            else -> CanonicalBatchLookup.Missing
+        }
+    }
+
+    /**
+     * Crash-restart resolution combining runner-status metadata with disk-verified canonical
+     * batch lookup. NEVER promotes runner-status metadata alone to a durable PASS when the
+     * canonical batch record is missing or conflicting on disk.
+     */
+    fun resolvePostCrashStatus(
+        runnerStatusState: String,
+        runnerStatusStage: String,
+        runnerBatchId: String?,
+        lookup: CanonicalBatchLookup,
+    ): PostCrashResolution {
+        if (runnerBatchId == null) {
+            return if (runnerStatusState in setOf("PASS", "RUNNING", "WAITING")) {
+                PostCrashResolution("INTERRUPTED", "no_automatic_replay", durableBatchVerified = false)
+            } else {
+                PostCrashResolution(runnerStatusState, runnerStatusStage, durableBatchVerified = false)
+            }
+        }
+        return when (lookup) {
+            is CanonicalBatchLookup.Found -> {
+                val diskState = lookup.batch["state"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+                val stage = if (runnerStatusState in setOf("RUNNING", "WAITING")) {
+                    "export_status_unavailable"
+                } else {
+                    runnerStatusStage
+                }
+                PostCrashResolution(diskState, stage, durableBatchVerified = true)
+            }
+            is CanonicalBatchLookup.Conflict ->
+                PostCrashResolution("UNKNOWN", lookup.reason, durableBatchVerified = false)
+            CanonicalBatchLookup.Missing ->
+                if (runnerStatusState in setOf("RUNNING", "WAITING")) {
+                    PostCrashResolution("INTERRUPTED", "no_automatic_replay", durableBatchVerified = false)
+                } else {
+                    PostCrashResolution("UNKNOWN", "canonical_batch_unpersisted_no_replay", durableBatchVerified = false)
+                }
+        }
+    }
+
     fun persistRun(
         canonical: JsonObject,
         writeHistory: (JsonObject) -> Unit,
         writeLatest: (JsonObject) -> Unit,
         publishLive: () -> Unit = {},
+        verifyHistory: ((JsonObject) -> Boolean)? = null,
+        verifyLatest: ((JsonObject) -> Boolean)? = null,
     ): RunResult {
         val canonicalOutcome = canonical["outcome"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
-        val historyStatus = if (runCatching { writeHistory(canonical) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
-        val latestStatus = if (runCatching { writeLatest(canonical) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
+        val historyStatus = writeAndVerify(canonical, writeHistory, verifyHistory)
+        val latestStatus = writeAndVerify(canonical, writeLatest, verifyLatest)
         val liveStatus = if (runCatching { publishLive() }.isSuccess) {
             DebugQaStorageStatus.SAVED
         } else DebugQaStorageStatus.FAILED
+        val durable = historyStatus == DebugQaStorageStatus.SAVED || latestStatus == DebugQaStorageStatus.SAVED
         val persistence = buildJsonObject {
             put("canonical_outcome", canonicalOutcome)
+            put("canonical_durably_persisted", durable)
+            put("durability_state", if (durable) "DURABLE_ON_DISK" else "MEMORY_ONLY_UNPERSISTED")
+            put("disk_recovery_available", durable)
             put("history_status", historyStatus.name)
             put("latest_status", latestStatus.name)
             put("live_status", liveStatus.name)
@@ -252,21 +406,23 @@ internal object DebugQaCanonicalPersistence {
         writeLatest: (JsonObject) -> Unit,
         exportEnabled: Boolean,
         exportBatch: (JsonObject) -> String,
+        verifyHistory: ((JsonObject) -> Boolean)? = null,
+        verifyLatest: ((JsonObject) -> Boolean)? = null,
     ): BatchResult {
         val canonicalState = canonicalBatch["state"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
-        val historyStatus = if (runCatching { writeHistory(canonicalBatch) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
-        val latestStatus = if (runCatching { writeLatest(canonicalBatch) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
+        val historyStatus = writeAndVerify(canonicalBatch, writeHistory, verifyHistory)
+        val latestStatus = writeAndVerify(canonicalBatch, writeLatest, verifyLatest)
         val exportStatus = if (!exportEnabled) {
             "NOT_ENABLED"
         } else {
             runCatching { exportBatch(canonicalBatch) }.getOrDefault("FAILED")
         }
+        val durable = historyStatus == DebugQaStorageStatus.SAVED || latestStatus == DebugQaStorageStatus.SAVED
         val persistence = buildJsonObject {
             put("canonical_state", canonicalState)
+            put("canonical_durably_persisted", durable)
+            put("durability_state", if (durable) "DURABLE_ON_DISK" else "MEMORY_ONLY_UNPERSISTED")
+            put("disk_recovery_available", durable)
             put("history_status", historyStatus.name)
             put("latest_status", latestStatus.name)
             put("export_status", exportStatus)
@@ -281,7 +437,8 @@ internal object DebugQaCanonicalPersistence {
     }
 
     /**
-     * Storage-only recovery from an already-committed immutable canonical batch.
+     * Storage-only recovery from an already-committed authoritative immutable canonical batch
+     * (either verified on disk by exact batch ID, or still held live in memory in the current process).
      * Performs ZERO input execution and ZERO key replay.
      */
     fun recoverBatchStorageAndExport(
@@ -292,25 +449,30 @@ internal object DebugQaCanonicalPersistence {
         writeHistory: (JsonObject) -> Unit,
         writeLatest: (JsonObject) -> Unit,
         exportBatch: (JsonObject) -> String,
+        verifyHistory: ((JsonObject) -> Boolean)? = null,
+        verifyLatest: ((JsonObject) -> Boolean)? = null,
+        alreadyDurableOnDisk: Boolean = true,
     ): BatchResult {
         val canonicalState = canonicalBatch["state"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
         val historyStatus = if (!recoverHistory) {
             DebugQaStorageStatus.SKIPPED
-        } else if (runCatching { writeHistory(canonicalBatch) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
+        } else writeAndVerify(canonicalBatch, writeHistory, verifyHistory)
         val latestStatus = if (!recoverLatest) {
             DebugQaStorageStatus.SKIPPED
-        } else if (runCatching { writeLatest(canonicalBatch) }.isSuccess) {
-            DebugQaStorageStatus.SAVED
-        } else DebugQaStorageStatus.FAILED
+        } else writeAndVerify(canonicalBatch, writeLatest, verifyLatest)
         val exportStatus = if (!recoverExport) {
             "SKIPPED"
         } else {
             runCatching { exportBatch(canonicalBatch) }.getOrDefault("FAILED")
         }
+        val durableNow = alreadyDurableOnDisk ||
+            historyStatus == DebugQaStorageStatus.SAVED ||
+            latestStatus == DebugQaStorageStatus.SAVED
         val persistence = buildJsonObject {
             put("canonical_state", canonicalState)
+            put("canonical_durably_persisted", durableNow)
+            put("durability_state", if (durableNow) "DURABLE_ON_DISK" else "MEMORY_ONLY_UNPERSISTED")
+            put("disk_recovery_available", durableNow)
             put("history_status", historyStatus.name)
             put("latest_status", latestStatus.name)
             put("export_status", exportStatus)

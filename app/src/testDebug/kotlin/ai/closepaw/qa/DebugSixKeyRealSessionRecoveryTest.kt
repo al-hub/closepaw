@@ -1921,13 +1921,14 @@ class DebugSixKeyRealSessionRecoveryTest {
                     if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
             },
             dispatchSequence = { _, _ -> error("must use checkpointed seam") },
-            dispatchSequenceWithCheckpoint = { _, _, emit ->
-                emit(buildJsonObject {
+            dispatchSequenceWithCheckpoint = { _, _, _, emit ->
+                assertTrue(emit(buildJsonObject {
                     put("event", "pre_dispatch_boundary")
                     put("last_confirmed_key", 3)
                     put("pending_key_index", 4)
                     put("pending_step_state", "dispatched_unconfirmed")
                     put("outcome_unknown", true)
+                    put("known_submitted", false)
                     put("recovery_attempts", 1)
                     put("recovery_elapsed_ms", 420L)
                     put("first_error_code", "display_isolated_screenshot_timeout")
@@ -1944,16 +1945,17 @@ class DebugSixKeyRealSessionRecoveryTest {
                         put("last_observe_ms", 120L)
                         put("last_dispatch_ms", 55L)
                     })
-                })
-                emit(buildJsonObject {
+                }))
+                assertTrue(emit(buildJsonObject {
                     put("event", "key_confirmed")
                     put("last_confirmed_key", 6)
                     put("pending_key_index", 6)
                     put("pending_step_state", "confirmed")
                     put("outcome_unknown", false)
+                    put("known_submitted", true)
                     put("recovery_attempts", 1)
                     put("recovery_elapsed_ms", 420L)
-                })
+                }))
                 DebugSixKeyExecution.SequencePacket(true, buildJsonObject {
                     put("action_attempted", true); put("outcome_unknown", false)
                     put("app_result_verified", true); put("completed_keys", 6)
@@ -2003,5 +2005,232 @@ class DebugSixKeyRealSessionRecoveryTest {
         assertEquals("keyboard_sequence_recovery_budget_exhausted", outExpired.failure)
         assertEquals(0, dispatches)
         assertEquals(1, expiredBudget.used)
+    }
+
+    @Test
+    fun r2_perActionRecoveryFlag_splitActualVsWriteAheadDispatch_mandatoryLayoutAndKeyCheckpoints_andPopupResample() = runBlocking {
+        // 1. Challenge A counterexample in DebugSixKeyExecution.runWithSeam:
+        //    Layout switch recovers at t=1_000 (used=1), confirms at t=15_900 (+14_900ms),
+        //    normal Key 1 at t=16_100 (+15_100ms) with NO new recovery claim -> MUST PASS,
+        //    initialKeyInRecovery passed as false, cumulative budget preserved at used=1!
+        val fLatin = latinFrame("fp-r2-latin")
+        val fHangul = hangulFrame("fp-r2-hangul")
+        val fFinal = hangulFrame("fp-r2-final", text = "가 나 ", sel = 4)
+        var clockA = 1_000L
+        val budgetA = SharedQaRecoveryBudget(maxAttempts = 3, maxElapsedMs = 15_000L, clockMs = { clockA })
+        var switchAttempt = 0
+        val seenSwitchInRecovery = mutableListOf<Boolean>()
+        var seenKey1InRecovery: Boolean? = null
+        val capturesA = ArrayDeque(listOf(fLatin, fLatin, fHangul, fFinal))
+        val outA = DebugSixKeyExecution.runWithSeam(
+            captureFrame = { capturesA.removeFirst() },
+            observeSequence = {
+                clockA = 1_000L + 15_100L // +15_100ms past layout switch's recovery claim!
+                DebugSixKeyExecution.ObservePacket(true, obsData("obs-r2a", "vis-r2a"), certifiedFrame = fHangul)
+            },
+            certifyCandidate = { _, _, cand, _ ->
+                PixelCertificationOutcome(TapBounds(10, 10, 80, 80),
+                    if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
+            },
+            dispatchSequence = { _, _ -> error("must use checkpointed seam") },
+            dispatchSequenceWithCheckpoint = { _, _, key1InRecovery, _ ->
+                seenKey1InRecovery = key1InRecovery
+                DebugSixKeyExecution.SequencePacket(true, buildJsonObject {
+                    put("action_attempted", true); put("outcome_unknown", false)
+                    put("app_result_verified", true); put("completed_keys", 6)
+                })
+            },
+            switchToKoreanLayoutWithRecovery = { _, _, _, inRec ->
+                seenSwitchInRecovery += inRec
+                switchAttempt++
+                if (switchAttempt == 1) {
+                    DebugSixKeyExecution.LayoutSwitchPacket(false, false, false, "display_isolated_screenshot_timeout")
+                } else {
+                    clockA = 1_000L + 14_900L // Confirms at +14_900ms!
+                    DebugSixKeyExecution.LayoutSwitchPacket(true, true, false)
+                }
+            },
+            sessionId = "s-r2a", sessionEpoch = 1L, first = fLatin, allowed = { true },
+            checkpoint = { _, _ -> },
+            clockMs = { clockA },
+            recoveryBudget = budgetA,
+        )
+        assertNull("Normal Key 1 after confirmed recovered layout switch must PASS, got ${outA.failure}", outA.failure)
+        assertEquals(listOf(false, true), seenSwitchInRecovery)
+        assertEquals("Per-action recovery flag must clear after layoutSwitchConfirmed", false, seenKey1InRecovery)
+        assertEquals("Cumulative recovery budget must NOT be reset", 1, budgetA.used)
+        assertTrue(outA.recoveryElapsedMs >= 15_100L)
+        assertTrue(outA.sequenceElapsedMs >= 15_100L)
+
+        // 2. Challenge E: Split actual_keys_dispatched vs write-ahead possibleDispatchKey across Key 1 & Key 4
+        val progressTrail = mutableListOf<DebugSixKeyExecution.Progress>()
+        val framesE = ArrayDeque(listOf(fHangul, fFinal))
+        val outE = DebugSixKeyExecution.runWithSeam(
+            captureFrame = { framesE.removeFirst() },
+            observeSequence = { DebugSixKeyExecution.ObservePacket(true, obsData("obs-r2e", "vis-r2e"), certifiedFrame = fHangul) },
+            certifyCandidate = { _, _, cand, _ ->
+                PixelCertificationOutcome(TapBounds(10, 10, 80, 80),
+                    if (cand.imageOnly) "space_glyph" else "native_structural_and_live_surface")
+            },
+            dispatchSequence = { _, _ -> error("must use checkpointed seam") },
+            dispatchSequenceWithCheckpoint = { _, _, _, emit ->
+                // Key 1 write-ahead -> pre_touch_refused -> must keep attempts=0 and clear possibleDispatchKey!
+                assertTrue(emit(buildJsonObject {
+                    put("event", "pre_dispatch_boundary"); put("last_confirmed_key", 0); put("pending_key_index", 1)
+                    put("pending_step_state", "dispatched_unconfirmed"); put("outcome_unknown", true); put("known_submitted", false)
+                }))
+                assertTrue(emit(buildJsonObject {
+                    put("event", "pre_touch_refused"); put("last_confirmed_key", 0); put("pending_key_index", 1)
+                    put("pending_step_state", "not_dispatched"); put("outcome_unknown", false); put("known_submitted", false)
+                }))
+                // Key 4 write-ahead -> pre_touch_refused -> must keep attempts=3 and clear possibleDispatchKey!
+                assertTrue(emit(buildJsonObject {
+                    put("event", "pre_dispatch_boundary"); put("last_confirmed_key", 3); put("pending_key_index", 4)
+                    put("pending_step_state", "dispatched_unconfirmed"); put("outcome_unknown", true); put("known_submitted", false)
+                }))
+                assertTrue(emit(buildJsonObject {
+                    put("event", "pre_touch_refused"); put("last_confirmed_key", 3); put("pending_key_index", 4)
+                    put("pending_step_state", "not_dispatched"); put("outcome_unknown", false); put("known_submitted", false)
+                }))
+                // Key 4 native confirmed submission with unknown postcondition -> attempts=4, knownUnconfirmedSubmissionKey=4!
+                assertTrue(emit(buildJsonObject {
+                    put("event", "dispatched_outcome_unknown"); put("last_confirmed_key", 3); put("pending_key_index", 4)
+                    put("pending_step_state", "dispatched_unconfirmed"); put("outcome_unknown", true); put("known_submitted", true)
+                }))
+                DebugSixKeyExecution.SequencePacket(false, buildJsonObject {
+                    put("reason_code", "gesture_unconfirmed")
+                    put("action_attempted", true); put("outcome_unknown", true)
+                    put("app_result_verified", false); put("completed_keys", 3)
+                    put("pending_step_state", "dispatched_unconfirmed"); put("pending_key_index", 4)
+                })
+            },
+            sessionId = "s-r2e", sessionEpoch = 1L, first = fHangul, allowed = { true },
+            checkpoint = { p, _ -> progressTrail += p },
+        )
+        assertEquals("gesture_unconfirmed", outE.failure)
+        val engineProgs = progressTrail.filter { it.latestEngineCheckpoint != null }
+        assertEquals(5, engineProgs.size)
+        // K1 write-ahead: attempts=0 (NOT 1!), possibleDispatchKey=1, uncertain=true
+        assertEquals(0, engineProgs[0].attempts)
+        assertEquals(1, engineProgs[0].possibleDispatchKey)
+        assertTrue(engineProgs[0].uncertain)
+        // K1 pre_touch_refused: attempts=0, possibleDispatchKey=null, uncertain=false
+        assertEquals(0, engineProgs[1].attempts)
+        assertNull(engineProgs[1].possibleDispatchKey)
+        assertFalse(engineProgs[1].uncertain)
+        // K4 write-ahead: attempts=3 (NOT 4!), possibleDispatchKey=4, uncertain=true
+        assertEquals(3, engineProgs[2].attempts)
+        assertEquals(4, engineProgs[2].possibleDispatchKey)
+        assertTrue(engineProgs[2].uncertain)
+        // K4 pre_touch_refused: attempts=3, possibleDispatchKey=null, uncertain=false
+        assertEquals(3, engineProgs[3].attempts)
+        assertNull(engineProgs[3].possibleDispatchKey)
+        assertFalse(engineProgs[3].uncertain)
+        // K4 known submitted outcome unknown: attempts=4, possibleDispatchKey=null, knownUnconfirmedSubmissionKey=4, uncertain=true
+        assertEquals(4, engineProgs[4].attempts)
+        assertNull(engineProgs[4].possibleDispatchKey)
+        assertEquals(4, engineProgs[4].knownUnconfirmedSubmissionKey)
+        assertTrue(engineProgs[4].uncertain)
+
+        // 3. Mandatory pre-dispatch durable checkpoint write failure blocks layout switch BEFORE OS submission!
+        var switchDispatches = 0
+        val outSwitchFailDisk = DebugSixKeyExecution.runWithSeam(
+            captureFrame = { fLatin },
+            observeSequence = { error("not reached") },
+            certifyCandidate = { _, _, _, _ -> error("not reached") },
+            dispatchSequence = { _, _ -> error("not reached") },
+            switchToKoreanLayoutWithRecovery = { _, _, _, _ -> switchDispatches++; error("must NOT dispatch switch without durable boundary") },
+            sessionId = "s-r2-swdisk", sessionEpoch = 1L, first = fLatin, allowed = { true },
+            checkpoint = { _, _ -> },
+            durableCheckpoint = { p, _ -> p.stage != "layout_readiness_switch_dispatch" },
+        )
+        assertEquals("pre_dispatch_checkpoint_write_failed", outSwitchFailDisk.failure)
+        assertEquals(0, switchDispatches)
+        assertFalse(outSwitchFailDisk.progress.uncertain)
+
+        // 4. Bounded read-only Chrome menu popup resample on exact transient reason (ZERO menu click replay!)
+        val menuNode = ControlNode(
+            id = 50, text = "", description = "More options", resourceId = "com.android.chrome:id/menu_button",
+            clickable = true, enabled = true, bounds = "950 80 1060 180", className = "android.widget.ImageButton",
+            sourceWindowId = 10, sourcePackage = "com.android.chrome",
+        )
+        val newTabNode = ControlNode(
+            id = 51, text = "New tab", description = "", resourceId = "com.android.chrome:id/menu_item_text",
+            clickable = true, enabled = true, bounds = "600 200 1020 300", className = "android.widget.TextView",
+            sourceWindowId = 10, sourcePackage = "com.android.chrome",
+        )
+        val blankOmniboxNode = ControlNode(
+            id = 52, text = "", description = "", resourceId = "com.android.chrome:id/url_bar",
+            clickable = true, editable = true, enabled = true, focusable = true, focused = true, empty = true,
+            selectionStart = 0, selectionEnd = 0, bounds = "100 100 900 200", className = "android.widget.EditText",
+            sourceWindowId = 10, sourcePackage = "com.android.chrome", nativeEditorId = "chrome-url-new",
+        )
+        val tabsBeforeNode = ControlNode(
+            id = 49, text = "", description = "1 open tab", resourceId = "com.android.chrome:id/tab_switcher_button",
+            clickable = true, enabled = true, bounds = "820 80 940 180", className = "android.widget.ImageButton",
+            sourceWindowId = 10, sourcePackage = "com.android.chrome",
+        )
+        val tabsAfterNode = tabsBeforeNode.copy(description = "2 open tabs")
+        val startChromeFrame = ControlFrame(
+            packageName = "com.android.chrome", windowId = 10, fingerprint = "fp-chrome-start",
+            nodes = listOf(tabsBeforeNode, menuNode), foregroundWindowId = 10, touchContext = "tc-chrome",
+        )
+        val transientPopupFrame = startChromeFrame.copy(reason = "screen_changed")
+        val popupReadyFrame = ControlFrame(
+            packageName = "com.android.chrome", windowId = 10, fingerprint = "fp-chrome-popup",
+            nodes = listOf(newTabNode), foregroundWindowId = 10, touchContext = "tc-chrome",
+        )
+        val newTabReadyFrame = ControlFrame(
+            packageName = "com.android.chrome", windowId = 10, fingerprint = "fp-chrome-newtab",
+            nodes = listOf(tabsAfterNode, blankOmniboxNode), foregroundWindowId = 10, touchContext = "tc-chrome",
+            keyboard = ControlKeyboard(20, "com.samsung.android.honeyboard", "com.samsung.android.honeyboard/.service.HoneyBoardService", true, true),
+            inputTargetId = 52,
+            inputTarget = blankOmniboxNode,
+        )
+        val prepCaptures = ArrayDeque(listOf(startChromeFrame, transientPopupFrame, popupReadyFrame, newTabReadyFrame))
+        var menuClicks = 0
+        val prepRes = DebugOneStopQa.prepareChromeEditorWithSeam(
+            capture = { if (prepCaptures.size > 1) prepCaptures.removeFirst() else prepCaptures.first() },
+            inspectWindow = {
+                DebugOneStopQa.ChromeWindowFacts(
+                    chromeRoot = true, rootWindowFound = true, applicationWindow = true,
+                    active = true, focused = true, chromeOwned = true, rootPresent = true,
+                    pictureInPicture = false,
+                )
+            },
+            clickNode = { _, _, phase ->
+                if (phase == "chrome_menu_dispatch") menuClicks++
+                DebugOneStopQa.ChromeActionOutcome(confirmed = true, attempted = true, unknown = false)
+            },
+            dispatchBack = { _, _ -> error("not reached") },
+            allowed = { true },
+            diagnosticOnly = false,
+            onPhase = {},
+            pause = {},
+        )
+        assertNotNull("Transient screen_changed on menu popup must recover passively: ${prepRes.failure}", prepRes.frame)
+        assertEquals("Must NOT replay Chrome menu click", 1, menuClicks)
+        assertTrue(prepRes.chromeRecoveryReads >= 1)
+
+        // Non-transient security refusal on menu popup must NOT resample!
+        val secCaptures = ArrayDeque(listOf(startChromeFrame, startChromeFrame.copy(reason = "secure_window")))
+        val secPrep = DebugOneStopQa.prepareChromeEditorWithSeam(
+            capture = { secCaptures.removeFirst() },
+            inspectWindow = {
+                DebugOneStopQa.ChromeWindowFacts(
+                    chromeRoot = true, rootWindowFound = true, applicationWindow = true,
+                    active = true, focused = true, chromeOwned = true, rootPresent = true,
+                    pictureInPicture = false,
+                )
+            },
+            clickNode = { _, _, _ -> DebugOneStopQa.ChromeActionOutcome(confirmed = true, attempted = true, unknown = false) },
+            dispatchBack = { _, _ -> error("not reached") },
+            allowed = { true },
+            diagnosticOnly = false,
+            onPhase = {},
+            pause = {},
+        )
+        assertNull(secPrep.frame)
+        assertEquals(0, secPrep.chromeRecoveryReads)
     }
 }

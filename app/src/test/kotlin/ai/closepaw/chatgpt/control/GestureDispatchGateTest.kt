@@ -359,4 +359,43 @@ class GestureDispatchGateTest {
         assertEquals(0, dispatches8b)
         s8.end()
     }
+
+    @Test fun resolveBoundaryRefusal_extractsBothVisualAutonomousAndSemanticPreTouchGuard_andEnforcesTwoStageGate() {
+        var tripped = false
+        val semanticCtx = PreTouchBoundaryGuard { if (tripped) "six_key_sequence_deadline_exceeded" else null }
+        val resolvedSemantic = GestureDispatchGate.resolveBoundaryRefusal(semanticCtx)
+        assertNotNull(resolvedSemantic)
+        assertNull(resolvedSemantic!!.invoke())
+
+        val session = ControlSession().apply { assertTrue(start()) }
+        var refused: String? = null
+        var marks = 0
+        var dispatches = 0
+        val ok = GestureDispatchGate.guardAndDispatch(
+            session = { session },
+            expectedEpoch = session.epoch,
+            active = { true },
+            boundaryRefusal = resolvedSemantic,
+            policyRefusal = { tripped = true; null },
+            onRefused = { refused = it },
+            onMarkDispatch = { marks++ },
+            onDispatch = { dispatches++ },
+        )
+        assertFalse(ok)
+        assertEquals("six_key_sequence_deadline_exceeded", refused)
+        assertEquals(0, marks)
+        assertEquals(0, dispatches)
+
+        val visualCtx = AutonomousKeyboardDispatchContext(
+            nonce = "n", sequenceNonce = "s", sessionId = session.id, epoch = session.epoch,
+            observationId = "o", visualId = "v", stepIndex = 0, nodeId = 1, label = "한/영",
+            imageOnly = false, expectedNativeLabels = emptySet(),
+            kind = AutonomousDispatchKind.KOREAN_LAYOUT_SWITCH,
+            preTouchBoundaryRefusal = { "recovery_episode_elapsed_budget" },
+        )
+        val resolvedVisual = GestureDispatchGate.resolveBoundaryRefusal(visualCtx)
+        assertNotNull(resolvedVisual)
+        assertEquals("recovery_episode_elapsed_budget", resolvedVisual!!.invoke())
+        session.end()
+    }
 }
