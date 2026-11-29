@@ -28,6 +28,7 @@ android {
         versionName = project.findProperty("VERSION_NAME") as String
         val commitSha = providers.environmentVariable("GITHUB_SHA").orNull?.take(12) ?: "unavailable"
         buildConfigField("String", "GIT_SHA", "\"$commitSha\"")
+        buildConfigField("String", "CAPTURE_QA_SOURCE_SHA", "\"unavailable\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -182,8 +183,8 @@ if (providers.gradleProperty("closepawCaptureCandidate").orNull == "true") {
     androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
         // Keep the side-by-side candidate updateable without changing the release version.
         variant.outputs.forEach { output ->
-            output.versionCode.set(171)
-            output.versionName.set("0.1.170-capturecandidate")
+            output.versionCode.set(172)
+            output.versionName.set("0.1.171-capturecandidate")
         }
         val testVariant = requireNotNull(variant.androidTest)
         tasks.register<org.gradle.api.tasks.Sync>("stageCaptureCandidate") {

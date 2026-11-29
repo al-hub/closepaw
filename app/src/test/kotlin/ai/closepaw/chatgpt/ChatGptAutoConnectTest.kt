@@ -47,6 +47,20 @@ class ChatGptAutoConnectTest {
         controller.stop()
     }
 
+    @Test fun candidateTunnelFailureStopsWithoutRetrying() = runTest {
+        val tunnel = FakeTunnel()
+        val controller = TunnelReconnectController(backgroundScope, tunnel, { true }, allowRetry = false)
+        controller.start(18428)
+        runCurrent()
+        assertEquals(1, tunnel.starts)
+        tunnel.status.value = TunnelStatus.Failed("secure_tunnel_io_failed:IOException")
+        runCurrent()
+        advanceTimeBy(120000)
+        runCurrent()
+        assertEquals(1, tunnel.starts)
+        assertEquals(TunnelStatus.Stopped, tunnel.status.value)
+    }
+
     @Test fun stopDuringBackoffCancelsReconnect() = runTest {
         val tunnel = FakeTunnel()
         var enabled = true

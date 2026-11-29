@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatGptServiceStartTest {
+    @Test fun secureCandidateActionRequiresBothDebugBuildAndCandidatePackage() {
+        assertTrue(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = true, captureCandidate = true))
+        assertFalse(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = true, captureCandidate = false))
+        assertFalse(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = false, captureCandidate = true))
+        assertFalse(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = false, captureCandidate = false))
+    }
+
     @Test fun successfulSubmissionRequestsServiceExactlyOnce() {
         var starts = 0
         assertTrue(ChatGptMcpService.requestConnectionStart("connect_start_blocked") { starts++ })

@@ -17,6 +17,7 @@ internal class TunnelReconnectController(
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onRetry: (Long, String) -> Unit = { _, _ -> },
     private val onFailure: (String) -> Unit = { _ -> },
+    private val allowRetry: Boolean = true,
 ) {
     private var job: Job? = null
     @Volatile private var retryBudgetExhausted = false
@@ -48,6 +49,10 @@ internal class TunnelReconnectController(
                     currentCoroutineContext().ensureActive()
                     if (!enabled()) return@launch
                     onFailure(failure.reason)
+                    if (!allowRetry) {
+                        tunnel.stop()
+                        return@launch
+                    }
                     if (!isRetryable(failure.reason)) return@launch
                     // A briefly healthy crash loop must not reset exponential backoff.
                     if (connectedAt?.let { nowMs() - it >= 60_000 } == true) {
