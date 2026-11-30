@@ -56,6 +56,7 @@ internal fun ChatGptConnectionCard() {
     }
     var editingSecureTunnel by remember { mutableStateOf(false) }
     var confirmCandidateSecure by remember { mutableStateOf(false) }
+    var releaseTunnelIdInput by remember { mutableStateOf("") }
     var tunnelIdInput by remember { mutableStateOf(configuredTunnelId.orEmpty()) }
     var runtimeKeyInput by remember { mutableStateOf("") }
     var configMessage by remember { mutableStateOf<String?>(null) }
@@ -307,19 +308,36 @@ internal fun ChatGptConnectionCard() {
             }
         }
         if (confirmCandidateSecure) {
+            val canStart = ChatGptMcpService.hasDistinctCandidateTunnel(configuredTunnelId, releaseTunnelIdInput)
             AlertDialog(
-                onDismissRequest = { confirmCandidateSecure = false },
+                onDismissRequest = {
+                    confirmCandidateSecure = false
+                    releaseTunnelIdInput = ""
+                },
                 title = { Text("Start Debug Secure Tunnel?") },
                 text = {
-                    Text("Stop the release connection first if it uses this tunnel. Stop Debug and use Connect in the release app to restore it.")
+                    OutlinedTextField(
+                        value = releaseTunnelIdInput,
+                        onValueChange = { releaseTunnelIdInput = it },
+                        label = { Text("Current Release Tunnel ID") },
+                        supportingText = { Text("Compared once with the saved Debug Tunnel ID. Never enter an API key.") },
+                        singleLine = true,
+                    )
                 },
                 dismissButton = {
-                    TextButton(onClick = { confirmCandidateSecure = false }) { Text("Cancel") }
-                },
-                confirmButton = {
                     TextButton(onClick = {
                         confirmCandidateSecure = false
-                        scope.launch(Dispatchers.IO) { ChatGptMcpService.startCandidateSecure(context.applicationContext) }
+                        releaseTunnelIdInput = ""
+                    }) { Text("Cancel") }
+                },
+                confirmButton = {
+                    TextButton(enabled = canStart, onClick = {
+                        val releaseId = releaseTunnelIdInput
+                        confirmCandidateSecure = false
+                        releaseTunnelIdInput = ""
+                        scope.launch(Dispatchers.IO) {
+                            ChatGptMcpService.startCandidateSecure(context.applicationContext, releaseId)
+                        }
                     }) { Text("Start") }
                 },
             )

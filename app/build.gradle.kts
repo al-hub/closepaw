@@ -183,8 +183,8 @@ if (providers.gradleProperty("closepawCaptureCandidate").orNull == "true") {
     androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
         // Keep the side-by-side candidate updateable without changing the release version.
         variant.outputs.forEach { output ->
-            output.versionCode.set(172)
-            output.versionName.set("0.1.171-capturecandidate")
+            output.versionCode.set(173)
+            output.versionName.set("0.1.172-capturecandidate")
         }
         val testVariant = requireNotNull(variant.androidTest)
         tasks.register<org.gradle.api.tasks.Sync>("stageCaptureCandidate") {

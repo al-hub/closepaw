@@ -8,7 +8,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Loopback-only HTTP CONNECT proxy used to let Android's Java networking stack
@@ -21,41 +20,42 @@ internal class AndroidControlPlaneConnectProxy(
     private val listenPort: Int = 18426,
     private val allowedHost: String = "api.openai.com",
 ) {
-    private val running = AtomicBoolean(false)
     private val workers: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "closepaw-control-plane-proxy-worker").apply { isDaemon = true }
     }
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
 
+    @Synchronized
     fun start(): String {
-        if (running.get()) return "http://$listenHost:$listenPort"
-        val server = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(listenHost), listenPort), 8)
+        serverSocket?.let { return "http://$listenHost:${it.localPort}" }
+        val server = ServerSocket()
+        try {
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(InetAddress.getByName(listenHost), listenPort), 8)
+        } catch (error: Exception) {
+            runCatching { server.close() }
+            throw error
         }
         serverSocket = server
-        running.set(true)
         acceptThread = Thread({
-            while (running.get()) {
+            while (!server.isClosed) {
                 try {
                     val client = server.accept()
                     workers.execute { handleClient(client) }
                 } catch (_: Exception) {
-                    if (running.get()) {
-                        // Keep the accept loop alive for transient client errors.
-                    }
+                    // The loop exits if this listener was closed during stop.
                 }
             }
         }, "closepaw-control-plane-proxy-accept").apply {
             isDaemon = true
             start()
         }
-        return "http://$listenHost:$listenPort"
+        return "http://$listenHost:${server.localPort}"
     }
 
+    @Synchronized
     fun stop() {
-        running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptThread?.interrupt()

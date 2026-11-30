@@ -23,7 +23,10 @@ internal class OpenAiSecureTunnelProvider(
     private val controlPlaneProxy: AndroidControlPlaneConnectProxy = AndroidControlPlaneConnectProxy(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val exclusiveHandoff: Boolean = false,
+    private val healthPort: Int = McpLocalRouting.RELEASE_HEALTH_PORT,
 ) : TunnelProvider {
+    private val healthListenAddr = "127.0.0.1:$healthPort"
+    private val readyUrl = "http://$healthListenAddr/readyz"
     private val processRef = AtomicReference<Process?>(null)
     private val _status = MutableStateFlow<TunnelStatus>(TunnelStatus.Stopped)
     override val status: StateFlow<TunnelStatus> = _status.asStateFlow()
@@ -54,7 +57,7 @@ internal class OpenAiSecureTunnelProvider(
             _status.value = TunnelStatus.Failed("control_plane_proxy_start_failed:${error.javaClass.simpleName}")
             return
         }
-        // The proxy already owns its shared listener. Refuse a stale readiness port
+        // The proxy already owns its listener. Refuse a stale readiness port
         // before launching a candidate that could otherwise read the old runtime's ready response.
         if (exclusiveHandoff && !readyPortAvailable()) {
             controlPlaneProxy.stop()
@@ -65,7 +68,7 @@ internal class OpenAiSecureTunnelProvider(
             ProcessBuilder(
                 binary.absolutePath,
                 "run",
-                "--health.listen-addr", HEALTH_LISTEN_ADDR,
+                "--health.listen-addr", healthListenAddr,
                 "--log.level=info",
                 "--log.format=struct-text",
             ).apply {
@@ -107,7 +110,7 @@ internal class OpenAiSecureTunnelProvider(
         readyJob = scope.launch {
             repeat(READY_ATTEMPTS) {
                 if (processRef.get() !== process || !process.isAlive) return@launch
-                if (readyProbe(READY_URL)) {
+                if (readyProbe(readyUrl)) {
                     if (processRef.get() === process && process.isAlive) {
                         _status.value = TunnelStatus.Connected(tunnelId = config.tunnelId)
                     }
@@ -153,7 +156,7 @@ internal class OpenAiSecureTunnelProvider(
         waitingForExit = true
         runCatching { process.destroy() }
         if (process.isAlive) runCatching { process.destroyForcibly() }
-        // Keep the shared proxy bound until the child actually exits, even when the
+        // Keep the proxy bound until the child actually exits, even when the
         // service scope has been cancelled. No waiting on Android's main thread.
         Thread({
             if (runCatching { process.waitFor() }.isSuccess) {
@@ -166,17 +169,15 @@ internal class OpenAiSecureTunnelProvider(
         }, "closepaw-debug-tunnel-stop").apply { isDaemon = true }.start()
     }
 
-    companion object {
-        private const val HEALTH_PORT = 18425
-        internal const val HEALTH_LISTEN_ADDR = "127.0.0.1:$HEALTH_PORT"
-        internal const val READY_URL = "http://$HEALTH_LISTEN_ADDR/readyz"
+    private fun readyPortAvailable(): Boolean = runCatching {
+        ServerSocket().use { socket ->
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress("127.0.0.1", healthPort))
+        }
+    }.isSuccess
 
-        private fun readyPortAvailable(): Boolean = runCatching {
-            ServerSocket().use { socket ->
-                socket.reuseAddress = true
-                socket.bind(InetSocketAddress("127.0.0.1", HEALTH_PORT))
-            }
-        }.isSuccess
+    companion object {
+        internal const val READY_URL = "http://127.0.0.1:${McpLocalRouting.RELEASE_HEALTH_PORT}/readyz"
         private const val READY_ATTEMPTS = 60
         private const val READY_POLL_MS = 500L
 

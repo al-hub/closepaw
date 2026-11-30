@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatGptServiceStartTest {
+    @Test fun debugTunnelRequiresAValidDifferentReleaseTunnelId() {
+        val candidate = "tunnel_" + "1".repeat(32)
+        val release = "tunnel_" + "2".repeat(32)
+
+        assertTrue(ChatGptMcpService.hasDistinctCandidateTunnel(candidate, release))
+        assertFalse(ChatGptMcpService.hasDistinctCandidateTunnel(candidate, " $candidate "))
+        assertFalse(ChatGptMcpService.hasDistinctCandidateTunnel(candidate, "not_a_tunnel_id"))
+        assertFalse(ChatGptMcpService.hasDistinctCandidateTunnel(candidate, null))
+        assertFalse(ChatGptMcpService.hasDistinctCandidateTunnel(null, release))
+    }
     @Test fun secureCandidateActionRequiresBothDebugBuildAndCandidatePackage() {
         assertTrue(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = true, captureCandidate = true))
         assertFalse(ChatGptMcpService.allowsCandidateSecureStart(debugBuild = true, captureCandidate = false))
