@@ -1,7 +1,7 @@
 """Pre-CI preflight checks for the side-by-side capture candidate variant.
 
-Verifies that ONLY the capture-candidate debug variant is bumped to code 173
-(`0.1.172-capturecandidate`, package `ai.closepaw.capturecandidate`) while
+Verifies that ONLY the capture-candidate debug variant is bumped to code 174
+(`0.1.173-capturecandidate`, package `ai.closepaw.capturecandidate`) while
 release `VERSION_CODE` and `VERSION_NAME` in `gradle.properties` stay unchanged.
 """
 from pathlib import Path
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CaptureCandidatePreflightTest(unittest.TestCase):
-    def test_candidate_version_code_173_and_name_without_touching_release(self):
+    def test_candidate_version_code_174_and_name_without_touching_release(self):
         gradle_props = (ROOT / "gradle.properties").read_text(encoding="utf-8")
         self.assertRegex(gradle_props, r"(?m)^VERSION_CODE=160$")
         self.assertRegex(gradle_props, r"(?m)^VERSION_NAME=0\.1\.159$")
@@ -25,8 +25,8 @@ class CaptureCandidatePreflightTest(unittest.TestCase):
         )
         self.assertIsNotNone(m, "closepawCaptureCandidate block must exist in app/build.gradle.kts")
         body = m.group("body")
-        self.assertIn("output.versionCode.set(173)", body)
-        self.assertIn('output.versionName.set("0.1.172-capturecandidate")', body)
+        self.assertIn("output.versionCode.set(174)", body)
+        self.assertIn('output.versionName.set("0.1.173-capturecandidate")', body)
         self.assertNotIn("output.versionCode.set(171)", body)
 
         # Candidate applicationId (base + suffix) and CaptureQaAcceptance.CANDIDATE must remain exact.
