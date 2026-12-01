@@ -12,6 +12,7 @@ import ai.closepaw.chatgpt.control.DisplayObservationRecoveryPolicy
 import ai.closepaw.chatgpt.control.GenericControl
 import ai.closepaw.chatgpt.control.HangulKeyComposer
 import ai.closepaw.chatgpt.control.NativeKeyboardStructuralCertification
+import ai.closepaw.chatgpt.operations.OperationResult
 import ai.closepaw.platform.virtualdisplay.ProjectionImageLease
 import ai.closepaw.platform.virtualdisplay.ProjectionImageTransport
 import android.content.Context
@@ -529,9 +530,124 @@ internal object DebugOneStopQa {
         }
     }
 
+    private val ALLOWED_CHROME_FOCUS_REASONS = setOf(
+        "focus_target_ineligible",
+        "focus_filter_missing",
+        "focus_authority_revoked",
+        "focus_observe_refused",
+        "focus_observe_output_unverified",
+        "focus_observe_package_mismatch",
+        "focus_observe_window_mismatch",
+        "focus_observe_configuration_mismatch",
+        "focus_observe_actions_disallowed",
+        "focus_candidate_duplicate",
+        "focus_candidate_nonblank",
+        "focus_candidate_missing",
+        "focus_candidate_moved",
+        "focus_candidate_attribute_mismatch",
+        "focus_candidate_id_missing",
+        "focus_click_refused",
+        "focus_click_unknown",
+    )
+
+    internal val ALLOWED_CHROME_FOCUS_OPERATION_REASONS: Set<String> = setOf(
+        "accessibility_permission_missing",
+        "active_root_missing",
+        "control_button_covers_target",
+        "control_chain_limit_observe_again",
+        "control_session_changed",
+        "control_session_changed_before_start",
+        "control_session_changed_observe_again",
+        "control_session_ended",
+        "control_session_id_mismatch",
+        "control_session_id_required",
+        "control_session_not_active",
+        "control_session_paused",
+        "control_session_required",
+        "device_locked",
+        "device_locked_or_unavailable",
+        "explicit_active_session_required",
+        "foreground_application_required",
+        "fresh_frame_incomplete",
+        "generic_control_disabled",
+        "generic_control_unavailable",
+        "native_action_unavailable",
+        "navigation_only",
+        "node_id_required",
+        "observation_expired",
+        "observation_required",
+        "owned_window_root_changed",
+        "post_observation_incomplete",
+        "post_observation_unavailable",
+        "runtime_interaction_not_allowed",
+        "screen_changed",
+        "screen_scan_incomplete",
+        "screen_share_revoked",
+        "screen_unreadable",
+        "secure_window",
+        "secure_window_changed",
+        "secure_window_probe_failed",
+        "secure_window_probe_throttled",
+        "stale_observation",
+        "surface_navigation_only",
+        "target_changed",
+        "target_not_clickable",
+        "target_not_in_observation",
+        "target_unavailable",
+        "touch_target_clipped_or_covered",
+        "touch_target_outside_region",
+        "touch_window_changed",
+        "touch_window_unavailable",
+        "truncated_observation",
+        "ui_busy",
+        "unsupported_action",
+        "window_snapshot_truncated",
+    )
+
+    internal fun safeFocusDiagnosticReason(code: String): String =
+        code.takeIf { it in ALLOWED_CHROME_FOCUS_REASONS } ?: "unavailable"
+
+    internal fun safeFocusOperationReason(code: String?): String? = when {
+        code == null -> null
+        code in ALLOWED_CHROME_FOCUS_OPERATION_REASONS -> code
+        else -> "unavailable"
+    }
+
+    internal fun hasStrictEmptyText(node: JsonObject): Boolean {
+        val text = node["text"] as? JsonPrimitive ?: return false
+        return text.isString && text.content.isEmpty()
+    }
+
     internal data class ChromeActionOutcome(
         val confirmed: Boolean, val attempted: Boolean, val unknown: Boolean,
+        val diagnostic: ChromeFocusDiagnostic? = null,
     )
+
+    internal data class ChromeFocusDiagnostic(
+        val reason: String,
+        val matchingCandidates: Int? = null,
+        val observedNodes: Int? = null,
+        val operationReason: String? = null,
+    ) {
+        fun safeReason(): String = safeFocusDiagnosticReason(reason)
+
+        fun redactedFactsJson(attempted: Boolean, unknown: Boolean): JsonObject = buildJsonObject {
+            matchingCandidates?.let { put("matching_candidates", it) }
+            observedNodes?.let { put("observed_nodes", it) }
+            safeFocusOperationReason(operationReason)?.let { put("operation_reason_code", it) }
+            put("action_attempted", attempted)
+            put("outcome_unknown", unknown)
+        }
+
+        fun redactedJson(attempted: Boolean, unknown: Boolean): JsonObject = buildJsonObject {
+            put("reason_code", safeReason())
+            matchingCandidates?.let { put("matching_candidates", it) }
+            observedNodes?.let { put("observed_nodes", it) }
+            safeFocusOperationReason(operationReason)?.let { put("operation_reason_code", it) }
+            put("action_attempted", attempted)
+            put("outcome_unknown", unknown)
+        }
+    }
 
     /** Revalidates guarded-omnibox invariants on the exact fresh observation used for Back. */
     internal fun guardedBackObservationMatches(
@@ -619,6 +735,31 @@ internal object DebugOneStopQa {
         onPhase: (String) -> Unit,
         pause: suspend (Long) -> Unit = { delay(it) },
         priorVerifiedBenchmarkText: String? = null,
+        onFocusFailure: (ChromeFocusDiagnostic, Boolean, Boolean) -> Unit = { _, _, _ -> },
+    ): ChromeReady = prepareChromeEditorCore(
+        capture = capture,
+        inspectWindow = inspectWindow,
+        clickNode = { frame, target, phase, _ -> clickNode(frame, target, phase) },
+        dispatchBack = dispatchBack,
+        allowed = allowed,
+        diagnosticOnly = diagnosticOnly,
+        onPhase = onPhase,
+        pause = pause,
+        priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
+        onFocusFailure = onFocusFailure,
+    )
+
+    private suspend fun prepareChromeEditorCore(
+        capture: suspend () -> ControlFrame,
+        inspectWindow: suspend () -> ChromeWindowFacts,
+        clickNode: suspend (ControlFrame, ai.closepaw.chatgpt.control.ControlNode, String, Boolean) -> ChromeActionOutcome,
+        dispatchBack: suspend (ControlFrame, String) -> ChromeActionOutcome,
+        allowed: () -> Boolean,
+        diagnosticOnly: Boolean,
+        onPhase: (String) -> Unit,
+        pause: suspend (Long) -> Unit = { delay(it) },
+        priorVerifiedBenchmarkText: String? = null,
+        onFocusFailure: (ChromeFocusDiagnostic, Boolean, Boolean) -> Unit = { _, _, _ -> },
     ): ChromeReady {
         var nativeRefusal: String? = null
         var diagnostics: ChromeSelectorFacts? = null
@@ -686,12 +827,19 @@ internal object DebugOneStopQa {
         ): Boolean {
             if (!safeChromeFrame(frame) || target.sourcePackage != CHROME ||
                 target.sourceWindowId != frame.windowId || !target.clickable ||
-                !target.enabled || target.password) return false
-            val outcome = clickNode(frame, target, phase)
+                !target.enabled || target.password) {
+                if (editorFocus) onFocusFailure(ChromeFocusDiagnostic("focus_target_ineligible"), false, false)
+                return false
+            }
+            val outcome = clickNode(frame, target, phase, editorFocus)
             if (outcome.attempted) {
                 if (editorFocus) focusClicks++ else navigationClicks++
             }
-            unknown = unknown || outcome.unknown || (outcome.attempted && !outcome.confirmed)
+            val unconfirmed = outcome.unknown || (outcome.attempted && !outcome.confirmed)
+            unknown = unknown || unconfirmed
+            if (editorFocus && (!outcome.confirmed || outcome.unknown)) {
+                outcome.diagnostic?.let { onFocusFailure(it, outcome.attempted, unconfirmed) }
+            }
             return outcome.confirmed && !outcome.unknown
         }
 
@@ -851,62 +999,22 @@ internal object DebugOneStopQa {
         port: AndroidControlPort, control: GenericControl, session: ControlSession,
         allowed: () -> Boolean, diagnosticOnly: Boolean,
         priorVerifiedBenchmarkText: String? = null,
+        onFocusFailure: (ChromeFocusDiagnostic, Boolean, Boolean) -> Unit,
         onPhase: (String) -> Unit,
-    ): ChromeReady = prepareChromeEditorWithSeam(
+    ): ChromeReady = prepareChromeEditorCore(
         capture = { port.capture() },
         inspectWindow = { chromeWindowFacts() },
-        clickNode = { frame, target, phase ->
-            val filter = target.resourceId.ifBlank {
-                val labels = menuDescriptions + setOf("새 탭", "New tab")
-                listOf(target.description.trim(), target.text.trim()).firstOrNull { it in labels }.orEmpty()
-            }
-            if (filter.isBlank()) {
-                ChromeActionOutcome(confirmed = false, attempted = false, unknown = false)
-            } else {
-                val observed = control.observe(filter = filter)
-                if (!observed.success ||
-                    observed.data["output_truncated"]?.jsonPrimitive?.booleanOrNull != false ||
-                    observed.data["package_name"]?.jsonPrimitive?.content != CHROME ||
-                    observed.data["window_id"]?.jsonPrimitive?.intOrNull != frame.windowId ||
-                    observed.data["configuration_revision"]?.jsonPrimitive?.longOrNull != frame.configurationRevision ||
-                    observed.data["node_actions_allowed"]?.jsonPrimitive?.booleanOrNull != true) {
-                    ChromeActionOutcome(confirmed = false, attempted = false, unknown = false)
-                } else {
-                    val matches = (observed.data["nodes"] as? JsonArray)
-                        ?.mapNotNull { it as? JsonObject }
-                        ?.filter {
-                            it["source_window_id"]?.jsonPrimitive?.intOrNull == frame.windowId &&
-                                it["resource_id"]?.jsonPrimitive?.content == target.resourceId &&
-                                (target.resourceId.isNotEmpty() ||
-                                    (it["description"]?.jsonPrimitive?.content == target.description.take(100) &&
-                                        it["text"]?.jsonPrimitive?.content == target.text.take(100))) &&
-                                it["class_name"]?.jsonPrimitive?.content == target.className &&
-                                it["bounds"]?.jsonPrimitive?.content == target.bounds &&
-                                it["clickable"]?.jsonPrimitive?.booleanOrNull == true &&
-                                it["enabled"]?.jsonPrimitive?.booleanOrNull == true
-                        }.orEmpty()
-                    val observationId = observed.data["observation_id"]?.jsonPrimitive?.content
-                    val nodeId = matches.singleOrNull()?.get("node_id")?.jsonPrimitive?.intOrNull
-                    if (matches.size != 1 || observationId == null || nodeId == null) {
-                        ChromeActionOutcome(confirmed = false, attempted = false, unknown = false)
-                    } else {
-                        onPhase(phase)
-                        val effect = control.action(buildJsonObject {
-                            put("action", "click")
-                            put("session_id", session.id)
-                            put("observation_id", observationId)
-                            put("node_id", nodeId)
-                        })
-                        val attempted = effect.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true
-                        val actionUnknown = effect.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true
-                        ChromeActionOutcome(
-                            confirmed = effect.success && !actionUnknown,
-                            attempted = attempted,
-                            unknown = actionUnknown || (attempted && !effect.success),
-                        )
-                    }
-                }
-            }
+        clickNode = { frame, target, phase, editorFocus ->
+            guardedChromeClick(
+                frame = frame,
+                target = target,
+                sessionId = session.id,
+                observe = { control.observe(filter = it) },
+                action = control::action,
+                beforeAction = { onPhase(phase) },
+                editorFocus = editorFocus,
+                allowed = allowed,
+            )
         },
         dispatchBack = { frame, phase ->
             val observed = control.observe(filter = "$CHROME:id/url_bar")
@@ -935,7 +1043,166 @@ internal object DebugOneStopQa {
         onPhase = onPhase,
         pause = { delay(it) },
         priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
+        onFocusFailure = onFocusFailure,
     )
+
+    internal suspend fun guardedChromeClick(
+        frame: ControlFrame,
+        target: ai.closepaw.chatgpt.control.ControlNode,
+        sessionId: String,
+        observe: suspend (String) -> OperationResult,
+        action: suspend (JsonObject) -> OperationResult,
+        beforeAction: () -> Unit,
+        editorFocus: Boolean = false,
+        allowed: () -> Boolean = { true },
+    ): ChromeActionOutcome {
+        fun JsonObject.boolStrictOrNull(key: String): Boolean? =
+            (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+
+        fun JsonObject.intStrictOrNull(key: String): Int? =
+            (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+
+        fun JsonObject.longStrictOrNull(key: String): Long? =
+            (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+
+        fun JsonObject.stringStrictOrNull(key: String): String? =
+            (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        fun refusal(
+            reason: String,
+            matchingCandidates: Int? = null,
+            observedNodes: Int? = null,
+            operationReason: String? = null,
+        ) = ChromeActionOutcome(
+            confirmed = false,
+            attempted = false,
+            unknown = false,
+            diagnostic = ChromeFocusDiagnostic(
+                reason = safeFocusDiagnosticReason(reason),
+                matchingCandidates = matchingCandidates,
+                observedNodes = observedNodes,
+                operationReason = operationReason,
+            ),
+        )
+
+        fun operationReason(result: OperationResult): String? {
+            if (!result.data.containsKey("reason_code")) return null
+            val raw = result.data["reason_code"]
+            return (raw as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(::safeFocusOperationReason)
+                ?: "unavailable"
+        }
+
+        val filter = target.resourceId.ifBlank {
+            val labels = menuDescriptions + setOf("새 탭", "New tab")
+            listOf(target.description.trim(), target.text.trim()).firstOrNull { it in labels }.orEmpty()
+        }
+        if (filter.isBlank()) return refusal("focus_filter_missing")
+        if (!allowed()) return refusal("focus_authority_revoked")
+
+        val observed = observe(filter)
+        val data = observed.data
+        val nodes = (data["nodes"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+        val observedNodeCount = if (data["nodes"] is JsonArray) nodes.size else null
+        val observationRefusal = when {
+            !observed.success -> "focus_observe_refused"
+            data.boolStrictOrNull("output_truncated") != false -> "focus_observe_output_unverified"
+            data.stringStrictOrNull("package_name") != CHROME -> "focus_observe_package_mismatch"
+            data.intStrictOrNull("window_id") != frame.windowId -> "focus_observe_window_mismatch"
+            data.longStrictOrNull("configuration_revision") != frame.configurationRevision ->
+                "focus_observe_configuration_mismatch"
+            data.boolStrictOrNull("node_actions_allowed") != true -> "focus_observe_actions_disallowed"
+            else -> null
+        }
+        if (observationRefusal != null) {
+            return refusal(
+                reason = observationRefusal,
+                observedNodes = observedNodeCount,
+                operationReason = operationReason(observed),
+            )
+        }
+
+        fun sameIdentity(node: JsonObject): Boolean =
+            node.stringStrictOrNull("resource_id") == target.resourceId &&
+                (target.resourceId.isNotEmpty() ||
+                    (node.stringStrictOrNull("description") == target.description.take(100) &&
+                        node.stringStrictOrNull("text") == target.text.take(100)))
+
+        fun sameAttributes(node: JsonObject): Boolean =
+            node.intStrictOrNull("source_window_id") == frame.windowId &&
+                node.stringStrictOrNull("class_name") == target.className &&
+                node.boolStrictOrNull("clickable") == true &&
+                node.boolStrictOrNull("enabled") == true
+
+        val identityMatches = nodes.filter(::sameIdentity)
+        val structuralMatches = identityMatches.filter {
+            sameAttributes(it) && it.stringStrictOrNull("bounds") == target.bounds
+        }
+        if (structuralMatches.size >= 2) {
+            return refusal(
+                reason = "focus_candidate_duplicate",
+                matchingCandidates = structuralMatches.size,
+                observedNodes = nodes.size,
+            )
+        }
+        if (structuralMatches.isEmpty()) {
+            val missingReason = when {
+                identityMatches.isEmpty() -> "focus_candidate_missing"
+                identityMatches.any(::sameAttributes) -> "focus_candidate_moved"
+                else -> "focus_candidate_attribute_mismatch"
+            }
+            return refusal(
+                reason = missingReason,
+                matchingCandidates = 0,
+                observedNodes = nodes.size,
+            )
+        }
+
+        val candidate = structuralMatches.single()
+        if (editorFocus && !hasStrictEmptyText(candidate)) {
+            return refusal(
+                reason = "focus_candidate_nonblank",
+                matchingCandidates = 0,
+                observedNodes = nodes.size,
+            )
+        }
+
+        val observationId = data.stringStrictOrNull("observation_id")?.takeIf { it.isNotBlank() }
+        val nodeId = candidate.intStrictOrNull("node_id")
+        if (observationId == null || nodeId == null) {
+            return refusal(
+                reason = "focus_candidate_id_missing",
+                matchingCandidates = 1,
+                observedNodes = nodes.size,
+            )
+        }
+
+        if (!allowed()) {
+            return refusal(
+                reason = "focus_authority_revoked",
+                matchingCandidates = 1,
+                observedNodes = nodes.size,
+            )
+        }
+
+        beforeAction()
+        val effect = action(buildJsonObject {
+            put("action", "click")
+            put("session_id", sessionId)
+            put("observation_id", observationId)
+            put("node_id", nodeId)
+        })
+        val attempted = effect.data.boolStrictOrNull("action_attempted") == true
+        val actionUnknown = effect.data.boolStrictOrNull("outcome_unknown") == true
+        val confirmed = effect.success && !actionUnknown
+        val unknown = actionUnknown || (attempted && !effect.success)
+        val diagnostic = if (confirmed) null else ChromeFocusDiagnostic(
+            reason = if (unknown) "focus_click_unknown" else "focus_click_refused",
+            matchingCandidates = 1,
+            observedNodes = nodes.size,
+            operationReason = operationReason(effect),
+        )
+        return ChromeActionOutcome(confirmed, attempted, unknown, diagnostic)
+    }
 
     internal fun sameEditor(first: ControlFrame, later: ControlFrame): Boolean {
         if (first.reason != null || later.reason != null ||
@@ -1448,6 +1715,14 @@ internal object DebugOneStopQa {
                 prepareChromeEditor(
                     localPort, localControl, session, allowed, diagnosticOnly,
                     priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
+                    onFocusFailure = { diagnostic, attempted, unknown ->
+                        ctx.recordStep(
+                            "chrome_editor_focus",
+                            if (unknown) "unknown" else "blocked",
+                            diagnostic.safeReason(),
+                            diagnostic.redactedFactsJson(attempted, unknown),
+                        )
+                    },
                 ) { phase ->
                     ctx.stage = phase
                     ctx.checkpoint("guarded_chrome_preparation")
