@@ -10,9 +10,9 @@ import kotlin.math.ceil
  *
  * Painted geometry in [PremiumControlDecoration.onDraw]:
  * - Rounded border inset by 3dp, max outer strokeWidth = 11dp (half-stroke inward = 5.5dp)
- *   -> straight-edge inward reach <= 8.5dp (conservatively masked to [EDGE_MARGIN_DP] = 10dp).
+ *   -> straight-edge inward reach <= 8.5dp (conservatively masked to 10dp = 10dp).
  * - Rounded corner radius = 25dp from the 3dp edge + 5.5dp half-stroke = 33.5dp
- *   -> 4 corner squares conservatively masked to [CORNER_SIZE_DP] = 34dp.
+ *   -> 4 corner squares conservatively masked to 34dp = 34dp.
  * - Transient target/effect ripples (cleared before keyboard capture) remain padded by
  *   [EFFECT_MARGIN_DP] = 40dp whenever active.
  *
@@ -20,19 +20,36 @@ import kotlin.math.ceil
  * the isolated window screenshot by OwnedPixelPolicy before any disclosure or touch.
  */
 internal object PremiumControlDecorationMaskPolicy {
-    internal const val EDGE_MARGIN_DP = 10.0
-    internal const val CORNER_SIZE_DP = 34.0
+    internal const val BORDER_INSET_DP = 3f
+    internal const val BORDER_RADIUS_DP = 25f
+    internal const val MAIN_STROKE_DP = 2f
+    internal const val BORDER_LAYERS = 3
+    internal const val TAP_GLOW_DP = 28f
+    internal const val TAP_RING_START_DP = 9f
+    internal const val TAP_RING_SWEEP_DP = 28f
+    internal const val TAP_RING_STILL_DP = 16f
+    internal const val TAP_RING_STROKE_DP = 2f
     internal const val EFFECT_MARGIN_DP = 40.0
+
+    fun layerStrokeDp(layer: Int): Float = MAIN_STROKE_DP + layer * 3f
+    private val borderReachDp = BORDER_INSET_DP + layerStrokeDp(BORDER_LAYERS) / 2f
 
     internal data class PixelRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
         val isEmpty: Boolean get() = left >= right || top >= bottom
     }
 
-    fun edgeMarginPx(density: Float): Int =
-        if (density > 0f && density.isFinite()) ceil(EDGE_MARGIN_DP * density.toDouble()).toInt() else 0
+    private fun coverPx(density: Float, reachDp: Float, minimumDp: Double): Int {
+        if (density <= 0f || !density.isFinite()) return 0
+        return maxOf(ceil(minimumDp * density).toInt(), ceil(reachDp.toDouble() * density).toInt() + 1)
+    }
 
-    fun cornerSizePx(density: Float): Int =
-        if (density > 0f && density.isFinite()) ceil(CORNER_SIZE_DP * density.toDouble()).toInt() else 0
+    fun edgeMarginPx(density: Float): Int = coverPx(density, borderReachDp, 10.0)
+
+    fun cornerSizePx(density: Float): Int = coverPx(density, borderReachDp + BORDER_RADIUS_DP, 34.0)
+
+    fun tapMarginPx(density: Float): Int = coverPx(
+        density, TAP_RING_START_DP + TAP_RING_SWEEP_DP + TAP_RING_STROKE_DP / 2f, EFFECT_MARGIN_DP,
+    )
 
     fun effectMarginPx(density: Float): Int =
         if (density > 0f && density.isFinite()) ceil(EFFECT_MARGIN_DP * density.toDouble()).toInt() else 0

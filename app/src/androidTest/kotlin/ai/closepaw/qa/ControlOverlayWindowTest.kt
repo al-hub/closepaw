@@ -1,6 +1,14 @@
 package ai.closepaw.qa
 
 import ai.closepaw.app.AgentService
+import ai.closepaw.app.PremiumControlDecoration
+import ai.closepaw.chatgpt.control.OwnedPixelPolicy
+import ai.closepaw.chatgpt.control.TapBounds
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.graphics.Region
+import android.graphics.RegionIterator
 import ai.closepaw.app.ServiceOverlayController
 import ai.closepaw.chatgpt.control.ControlSession
 import ai.closepaw.chatgpt.control.DisplayCapturePolicy
@@ -46,6 +54,52 @@ class ControlOverlayWindowTest {
         SystemClock.sleep(80)
         send(view, MotionEvent.ACTION_UP, down, x + dx, y + dy)
         instrumentation.waitForIdleSync()
+    }
+
+    private fun assertDecorationMaskCoversActualCanvas(decoration: PremiumControlDecoration) {
+        val origin = IntArray(2)
+        decoration.getLocationOnScreen(origin)
+        val width = decoration.width
+        val height = decoration.height
+        val pad = 16
+        val bitmap = Bitmap.createBitmap(width + 2 * pad, height + 2 * pad, Bitmap.Config.ARGB_8888)
+        val centerX = width / 2
+        val centerY = height / 2
+        try {
+            // Exercise a point outside the supplied node bounds without injecting input.
+            decoration.tap(Rect(origin[0], origin[1], origin[0] + 1, origin[1] + 1),
+                (origin[0] + centerX).toFloat(), (origin[1] + centerY).toFloat())
+            decoration.draw(Canvas(bitmap).apply { translate(pad.toFloat(), pad.toFloat()) })
+            val mask = decoration.screenshotMask()
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            assertTrue(pixels[(centerY + pad) * bitmap.width + centerX + pad] ushr 24 != 0)
+            pixels.forEachIndexed { index, pixel ->
+                if (pixel ushr 24 != 0) {
+                    val x = origin[0] + index % bitmap.width - pad
+                    val y = origin[1] + index / bitmap.width - pad
+                    if (!mask.contains(x, y)) fail("paint escapes screenshot mask at ($x, $y)")
+                }
+            }
+
+            val patch = TapBounds(0, 0, 2, 2)
+            val isolated = IntArray(4) { -1 }
+            fun verified(visible: Region, display: IntArray): Boolean {
+                val runs = mutableListOf<TapBounds>()
+                val iterator = RegionIterator(visible)
+                val rect = Rect()
+                while (iterator.next(rect)) runs.add(TapBounds(rect.left, rect.top, rect.right, rect.bottom))
+                return OwnedPixelPolicy.contains(
+                    requireNotNull(OwnedPixelPolicy.verifiedRegions(display, 2, isolated, patch, runs)), patch,
+                )
+            }
+            assertTrue(verified(Region(0, 0, 2, 2), isolated.copyOf()))
+            assertFalse(verified(Region(0, 0, 1, 2), isolated.copyOf()))
+            assertFalse(verified(Region(0, 0, 2, 2), isolated.copyOf().apply { this[0] = -16777216 }))
+        } finally {
+            decoration.clearEffects()
+            bitmap.recycle()
+        }
     }
 
     @Test fun sameLocationRecoveryAndHostRecreationNeverResumeEndedSession() {
@@ -163,6 +217,7 @@ class ControlOverlayWindowTest {
                         android.graphics.Color.alpha(bitmap.getPixel(bitmap.width / 2, row)))
                 }
                 bitmap.recycle()
+                assertDecorationMaskCoversActualCanvas(decoration as PremiumControlDecoration)
                 assertTrue(x.isAttachedToWindow)
                 assertNull(view(modernX))
                 assertEquals(0, params(island).flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
