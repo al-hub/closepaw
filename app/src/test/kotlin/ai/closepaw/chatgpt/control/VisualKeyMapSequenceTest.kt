@@ -3,6 +3,7 @@ package ai.closepaw.chatgpt.control
 import ai.closepaw.chatgpt.operations.OperationResult
 import ai.closepaw.model.ScreenImage
 import ai.closepaw.model.ScreenImageSource
+import ai.closepaw.security.ImageRevocationAuthority
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -383,7 +384,17 @@ class VisualKeyMapSequenceTest {
         assertEquals(listOf("ㄱ", "ㅏ"), f.touched)
     }
 
-    @Test fun verifiedStateChangesCacheOnlyTheirOwnMapAndOneShotShiftRequiresNewObservation() = runBlocking {
+    private fun withImageConsent(block: suspend () -> Unit) = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            block()
+        } finally {
+            VisualImageCache.clear()
+            ImageRevocationAuthority.revokeConsent()
+        }
+    }
+
+    @Test fun verifiedStateChangesCacheOnlyTheirOwnMapAndOneShotShiftRequiresNewObservation() = withImageConsent {
         val f = Fixture()
         assertTrue(f.run("가 ").success)
         f.switch("en")
@@ -490,7 +501,7 @@ class VisualKeyMapSequenceTest {
         }
     }
 
-    @Test fun fixedMixedBenchmarkThreeTimesPerSimulatedPath() = runBlocking {
+    @Test fun fixedMixedBenchmarkThreeTimesPerSimulatedPath() = withImageConsent {
         val phases = listOf(
             "ko" to "오늘 회의는 ", "shift" to "Z", "en" to "oom", "ko" to "으로 ",
             "numeric" to "3", "ko" to "시에 시작", "symbol" to "!", "ko" to " 자료는 ",
