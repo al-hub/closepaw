@@ -37,6 +37,14 @@ internal data class VisualTargetProof(val image: ScreenImage, val pixelHash: Str
         put("window_bounds", "${window.left} ${window.top} ${window.right} ${window.bottom}")
         put("coordinate_space", "snapshot_image_pixels"); put("expires_in_ms", if (scope == "keyboard" || image.source == ai.closepaw.model.ScreenImageSource.MEDIA_PROJECTION) 10_000 else 60_000)
     }
+    fun matchesNativeRevalidation(latest: VisualTargetProof): Boolean =
+        pixelHash == latest.pixelHash && window == latest.window && context == latest.context &&
+            sourceWindowId == latest.sourceWindowId && scope == latest.scope &&
+            sourceDisplayId == latest.sourceDisplayId && rotation == latest.rotation &&
+            disclosedRegions == latest.disclosedRegions && editorPrivacyGeneration == latest.editorPrivacyGeneration
+
+    fun ownsKeyboardTouchPatch(patch: TapBounds): Boolean = OwnedPixelPolicy.contains(disclosedRegions, patch)
+
     fun mapGeometry(rect: TapBounds): TapBounds? {
         if (scope == "screen_observe") return null
         if (image.width <= 0 || image.height <= 0 || !TapBounds(0, 0, image.width, image.height).contains(rect)) return null

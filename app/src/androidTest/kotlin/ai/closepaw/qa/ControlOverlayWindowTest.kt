@@ -69,7 +69,10 @@ class ControlOverlayWindowTest {
             // Exercise a point outside the supplied node bounds without injecting input.
             decoration.tap(Rect(origin[0], origin[1], origin[0] + 1, origin[1] + 1),
                 (origin[0] + centerX).toFloat(), (origin[1] + centerY).toFloat())
-            decoration.draw(Canvas(bitmap).apply { translate(pad.toFloat(), pad.toFloat()) })
+            val canvas = Canvas(bitmap).apply { translate(pad.toFloat(), pad.toFloat()) }
+            decoration.draw(canvas)
+            decoration.drawTapFeedback(canvas, centerX.toFloat(), centerY.toFloat(),
+                android.graphics.Color.WHITE, 1f, true, 1f)
             val mask = decoration.screenshotMask()
             val pixels = IntArray(bitmap.width * bitmap.height)
             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)

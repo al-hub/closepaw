@@ -1630,7 +1630,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                             ))
                             visualFailureReason else "visual_revalidation_failed",
                     )
-                if (latest.pixelHash != proof.pixelHash || latest.window != proof.window || latest.context != proof.context || latest.sourceWindowId != proof.sourceWindowId || latest.scope != proof.scope || latest.sourceDisplayId != proof.sourceDisplayId || latest.rotation != proof.rotation || latest.disclosedRegions != proof.disclosedRegions || latest.editorPrivacyGeneration != proof.editorPrivacyGeneration) {
+                if (!proof.matchesNativeRevalidation(latest)) {
                     ControlDiagnostics.record("visual_revalidation", "visual_pixels_or_geometry_changed", metrics = VisualRevalidationDiagnostics.metrics(proof, latest))
                     return@withTree ControlEffect(false,false,"visual_pixels_or_geometry_changed")
                 }
@@ -1668,7 +1668,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                     }
                         ?: return@withTree ControlEffect(false, false, "keyboard_touch_pixels_unverified")
                     val patch = selection.patch
-                    if (!OwnedPixelPolicy.contains(proof.disclosedRegions, patch))
+                    if (!proof.ownsKeyboardTouchPatch(patch))
                         return@withTree ControlEffect(false, false, "keyboard_touch_pixels_unverified")
                     ControlDiagnostics.record("keyboard_touch_geometry", if (selection.reused) "reused" else "computed")
                     visualKeyRect = Rect(patch.left, patch.top, patch.right, patch.bottom)

@@ -135,15 +135,7 @@ internal open class PremiumControlDecoration(
                 // A native node click/scroll has no known finger path. Only tap gets a point ripple.
                 if (event.kind == "tap" && event.x != null && event.y != null) {
                     val x = event.x - position[0]; val y = event.y - position[1]
-                    val glowRadius = geometry.TAP_GLOW_DP * density
-                    paint.shader = RadialGradient(x, y, glowRadius, intArrayOf(withAlpha(tint, (65 * opacity).toInt()), Color.TRANSPARENT), null, Shader.TileMode.CLAMP)
-                    paint.style = Paint.Style.FILL; paint.alpha = 255
-                    canvas.drawCircle(x, y, glowRadius, paint); paint.shader = null
-                    paint.style = Paint.Style.STROKE; paint.strokeWidth = geometry.TAP_RING_STROKE_DP * density
-                    paint.color = tint; paint.alpha = (190 * opacity).toInt()
-                    val ringRadius = if (animate) geometry.TAP_RING_START_DP + geometry.TAP_RING_SWEEP_DP * progress
-                        else geometry.TAP_RING_STILL_DP
-                    canvas.drawCircle(x, y, ringRadius * density, paint)
+                    drawTapFeedback(canvas, x, y, tint, opacity, animate, progress)
                 }
                 if (event.kind.startsWith("scroll")) drawDirection(canvas, rect, event.kind.endsWith("up"), tint, opacity)
             }
@@ -159,6 +151,21 @@ internal open class PremiumControlDecoration(
             if (remaining != Long.MAX_VALUE) postInvalidateDelayed(remaining)
         }
     }
+    internal fun drawTapFeedback(
+        canvas: Canvas, x: Float, y: Float, tint: Int, opacity: Float, animate: Boolean, progress: Float,
+    ) {
+        val geometry = PremiumControlDecorationMaskPolicy
+        val glowRadius = geometry.TAP_GLOW_DP * density
+        paint.shader = RadialGradient(x, y, glowRadius, intArrayOf(withAlpha(tint, (65 * opacity).toInt()), Color.TRANSPARENT), null, Shader.TileMode.CLAMP)
+        paint.style = Paint.Style.FILL; paint.alpha = 255
+        canvas.drawCircle(x, y, glowRadius, paint); paint.shader = null
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = geometry.TAP_RING_STROKE_DP * density
+        paint.color = tint; paint.alpha = (190 * opacity).toInt()
+        val ringRadius = if (animate) geometry.TAP_RING_START_DP + geometry.TAP_RING_SWEEP_DP * progress
+            else geometry.TAP_RING_STILL_DP
+        canvas.drawCircle(x, y, ringRadius * density, paint)
+    }
+
     private fun local(rect: RectF) = RectF(rect).apply { offset(-position[0].toFloat(), -position[1].toFloat()) }
     private fun withAlpha(color: Int, alpha: Int) = (color and 0x00ffffff) or (alpha.coerceIn(0, 255) shl 24)
     private fun drawTarget(canvas: Canvas, rect: RectF, color: Int, opacity: Float, planned: Boolean) {

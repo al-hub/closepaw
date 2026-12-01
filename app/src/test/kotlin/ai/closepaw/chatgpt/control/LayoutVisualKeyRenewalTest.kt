@@ -494,29 +494,36 @@ class LayoutVisualKeyRenewalTest {
 
     @Test
     fun noTouchRenewalRefusalRequiresFreshEditorAndNewConfirmationBeforeResuming() = runBlocking {
-        for (scenario in listOf("pixel_change", "capture_error", "missing_frame", "invalidated", "consent_changed")) {
+        val scenarios = listOf("pixel_change", "capture_error", "missing_frame", "invalidated",
+            "consent_changed", "editor_changed", "selection_changed", "session_changed", "unknown")
+        for (scenario in scenarios) {
             val f = Fixture()
             val ko = f.typeKeys("가", null, emptyList(),
                 listOf(Triple(100, "ㄱ", "0 20 50 60"), Triple(101, "ㅏ", "60 20 110 60")))
             assertTrue("$scenario: ${ko.summary}", ko.success)
-            val nativeBoundary = scenario == "capture_error"
+            val unknown = scenario == "unknown"
+            val nativeBoundary = scenario == "capture_error" || unknown
             if (nativeBoundary) f.capturePostDelayMs = 800L
             val anchor = f.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "한/영")
             assertTrue(anchor.summary, anchor.success)
             if (nativeBoundary) {
                 f.nativePreScanDelayMs = 722L
-                f.nextCaptureFailsWith = "screenshot_conversion_failed"
+                if (unknown) f.nativeForceAttemptedOnExpired = true
+                else f.nextCaptureFailsWith = "screenshot_conversion_failed"
                 f.nowMs += 8_634L
             } else {
                 f.nextPixelHash = "changed-semantic-key-proof"
                 f.nowMs += 12_000L
-                if (scenario in setOf("missing_frame", "invalidated", "consent_changed")) {
+                if (scenario != "pixel_change") {
                     // First capture belongs to renewal. The next is the post-refusal editor recheck.
                     f.onNextFrameCapture = {
                         f.onNextFrameCapture = {
                             when (scenario) {
                                 "missing_frame" -> f.nextFrameReason = "fixture_no_frame"
                                 "invalidated" -> f.control.invalidate()
+                                "editor_changed" -> f.editor = f.editor.copy(nativeEditorId = "other-editor")
+                                "selection_changed" -> f.editor = f.editor.copy(selectionStart = 0)
+                                "session_changed" -> f.active = ControlSession().apply { start() }
                                 "consent_changed" -> {
                                     ImageRevocationAuthority.revokeConsent()
                                     ImageRevocationAuthority.grantConsent()
@@ -529,21 +536,27 @@ class LayoutVisualKeyRenewalTest {
             }
             val checksBefore = f.nativeChecks
             val touchesBefore = f.touchedLabels.toList()
+            val editorBefore = f.editor
             val failed = f.control.action(f.actionInput(anchor, f.hanEngNode()))
             assertFalse("$scenario: ${failed.summary}", failed.success)
-            assertEquals(if (nativeBoundary) "keyboard_layout_proof_renewal_failed"
-                else "keyboard_layout_reconfirmation_required",
-                failed.data["reason_code"]?.jsonPrimitive?.content)
-            assertEquals(false, failed.data["action_attempted"]?.jsonPrimitive?.boolean)
-            assertEquals(false, failed.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            val reason = when {
+                unknown -> "visual_proof_invalid_or_expired"
+                nativeBoundary -> "keyboard_layout_proof_renewal_failed"
+                else -> "keyboard_layout_reconfirmation_required"
+            }
+            assertEquals(reason, failed.data["reason_code"]?.jsonPrimitive?.content)
+            assertEquals(unknown, failed.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(unknown, failed.data["outcome_unknown"]?.jsonPrimitive?.boolean)
             assertEquals(if (nativeBoundary) 1 else 0, f.nativeChecks - checksBefore)
             assertEquals(touchesBefore, f.touchedLabels)
             assertEquals("가", f.editor.text)
-            assertEquals(1, f.editor.selectionStart)
+            assertEquals(if (scenario == "selection_changed") 0 else 1, f.editor.selectionStart)
             assertEquals(1, f.editor.selectionEnd)
             val stale = f.control.action(f.actionInput(anchor, f.hanEngNode()))
-            assertEquals("observation_required", stale.data["reason_code"]?.jsonPrimitive?.content)
-
+            assertFalse(stale.success)
+            if (!unknown) assertEquals("observation_required", stale.data["reason_code"]?.jsonPrimitive?.content)
+            // Return to the original editor before the caller's fresh request to detect stale authority.
+            f.editor = editorBefore
             f.nativePreScanDelayMs = 0L
             f.capturePostDelayMs = 0L
             val fresh = f.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "한/영")
