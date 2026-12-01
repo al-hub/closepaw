@@ -243,7 +243,7 @@ class WindowVisualCaptureGeometryTest {
         suspend fun capture(changeOwnedPixel: Boolean) = Surface(width, height, IntArray(width * height) { Color.RED }
             .also { display ->
                 ime.copyInto(display, width * 10)
-                if (changeOwnedPixel) display[72 * width + 22] = Color.WHITE
+                if (changeOwnedPixel) display[57 * width + 22] = Color.WHITE
             }).use { full ->
             Surface(width, 90, ime).use { isolated ->
                 every { full.screenshot.timestamp } answers { SystemClock.uptimeMillis() }
@@ -262,8 +262,8 @@ class WindowVisualCaptureGeometryTest {
         val witnessed = capture(false)
         val repeated = capture(false)
         val changed = capture(true)
-        val whole = TapBounds(20, 70, 26, 76)
-        val partial = TapBounds(8, 70, 12, 76)
+        val whole = TapBounds(20, 55, 26, 61)
+        val partial = TapBounds(8, 55, 12, 61)
         assertEquals(whole, witnessed.map(whole))
         assertTrue(witnessed.matchesNativeRevalidation(repeated))
         assertTrue(witnessed.ownsKeyboardTouchPatch(whole))
