@@ -180,6 +180,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
     private data class KeyboardCheckpoint(val session: String, val epoch: Long, val consent: Long,
         val frame: ControlFrame)
     private var keyboardCheckpoint: KeyboardCheckpoint? = null
+    private val checkpointLock = Any()
+    private var checkpointGeneration = 0L
     // A verified continuation of one editor goal shares its recovery budget
     // across multiple <=6-key sequences. A genuinely new empty-editor goal
     // or a different session/consent gets a fresh ledger.
@@ -200,7 +202,11 @@ internal class GenericControl(private val port: ControlPort, private val allowed
     private var chainActions = 0
     private var noProgress = 0
     fun invalidate(clearSelections: Boolean = false) {
-        pendingTerminal = null; keyboardCheckpoint = null; sequenceRecoveryBudget = null; visualKeyMaps.clear()
+        synchronized(checkpointLock) {
+            checkpointGeneration++
+            keyboardCheckpoint = null
+        }
+        pendingTerminal = null; sequenceRecoveryBudget = null; visualKeyMaps.clear()
         VisualImageCache.remove(current?.frame?.visual?.id); current = null; port.invalidate()
         if (clearSelections) port.clearSelections()
     }
@@ -329,22 +335,33 @@ internal class GenericControl(private val port: ControlPort, private val allowed
         if (!allowed()) { current = null; return failure("generic_control_disabled") }
         val observation = current ?: return failure("observation_required")
         if (input["observation_id"]?.jsonPrimitive?.content != observation.id) return failure("stale_observation")
-        // Only a positively verified visual layout change can carry a sequence
-        // checkpoint across a separate action. An uncertain effect never carries it.
-        val checkpoint = keyboardCheckpoint
-        keyboardCheckpoint = null
+        // A verified layout change or a freshly verified no-touch refusal can carry a checkpoint.
+        val (checkpoint, generation) = synchronized(checkpointLock) {
+            (keyboardCheckpoint to checkpointGeneration).also { keyboardCheckpoint = null }
+        }
         val isLayout = input["action"]?.jsonPrimitive?.content == "visual_key" &&
             observation.frame.nodes.singleOrNull { it.id == input["node_id"]?.jsonPrimitive?.intOrNull }?.let {
                 VisualKeyboardPolicy.identifyCandidate(it, observation.frame.keyboard)?.kind ==
                     KeyboardKeyPolicy.Kind.LAYOUT
             } == true
         if (isLayout) {
+            val owner = checkpoint?.let { port.session() }
             val result = layoutVisualKeyAction(input, observation)
-            val after = current?.verificationFrame
-            if (checkpoint != null && result.success && after != null &&
-                KeyboardEditorContinuity.sameFocusedEditor(checkpoint.frame, after, allowAnonymousResize = false) &&
-                KeyboardEditorContinuity.sameValue(checkpoint.frame, after))
-                keyboardCheckpoint = checkpointFrame(after)?.let { checkpoint.copy(frame = it) }
+            if (checkpoint != null && owner != null) {
+                val after = if (result.success) current?.verificationFrame
+                    else layoutFailureCheckpointFrame(result, observation.verificationFrame, checkpoint, owner)
+                if (after != null &&
+                    KeyboardEditorContinuity.sameFocusedEditor(checkpoint.frame, after, allowAnonymousResize = false) &&
+                    KeyboardEditorContinuity.sameValue(checkpoint.frame, after)) {
+                    val verified = checkpointFrame(after)
+                    synchronized(checkpointLock) {
+                        if (verified != null && generation == checkpointGeneration &&
+                            checkpointOwnerStillValid(checkpoint, owner)) {
+                            keyboardCheckpoint = checkpoint.copy(frame = verified)
+                        }
+                    }
+                }
+            }
             return result
         }
         // Route keyboard text through this SAME single-use action executor for every key.
@@ -2315,6 +2332,40 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             current?.let { put("observation_id", it.id) }
         })
     }
+    private fun checkpointOwnerStillValid(checkpoint: KeyboardCheckpoint, owner: ControlSession): Boolean =
+        allowed() && port.session() === owner && owner.explicit && owner.state == ControlSession.State.ACTIVE &&
+            owner.id == checkpoint.session && owner.epoch == checkpoint.epoch &&
+            ai.closepaw.security.ImageRevocationAuthority.currentEpoch == checkpoint.consent &&
+            ai.closepaw.security.ImageRevocationAuthority.isConsentStillValid(checkpoint.consent)
+
+    private suspend fun layoutFailureCheckpointFrame(
+        result: OperationResult,
+        before: ControlFrame,
+        checkpoint: KeyboardCheckpoint,
+        owner: ControlSession,
+    ): ControlFrame? {
+        if (current != null || result.data["action_attempted"]?.jsonPrimitive?.booleanOrNull != false ||
+            result.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull != false) return null
+        val reason = result.data["reason_code"]?.jsonPrimitive?.contentOrNull
+        val captureReason = result.data["observation_reason_code"]?.jsonPrimitive?.contentOrNull
+        val recoverable = reason == "keyboard_layout_reconfirmation_required" ||
+            (reason == "keyboard_layout_proof_renewal_failed" &&
+                captureReason in setOf("screenshot_conversion_failed", "screenshot_compression_failed"))
+        if (!recoverable || !checkpointOwnerStillValid(checkpoint, owner)) return null
+        // Read the editor after the failure. Do not publish a proof or a new actionable observation.
+        val frame = port.capture()
+        return frame.takeIf {
+            it.reason == null && !it.truncated && !it.navigationOnly &&
+                it.packageName == before.packageName && it.windowId == before.windowId &&
+                it.foregroundWindowId == before.foregroundWindowId &&
+                it.windowContext.isNotBlank() && it.windowContext == before.windowContext &&
+                it.touchContext.isNotBlank() && it.touchContext == before.touchContext &&
+                it.configurationRevision == before.configurationRevision && it.keyboard == before.keyboard &&
+                KeyboardEditorContinuity.sameFocusedEditor(before, it, allowAnonymousResize = false) &&
+                KeyboardEditorContinuity.sameValue(before, it)
+        }
+    }
+
     private suspend fun layoutVisualKeyAction(input: JsonObject, observation: Observation): OperationResult {
         val anchorProof = observation.frame.visual
         val anchorNode = observation.frame.nodes.singleOrNull { it.id == input["node_id"]?.jsonPrimitive?.intOrNull }
@@ -2437,7 +2488,8 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             val anchorFrame = observation.verificationFrame
             val newNode = newer.frame.nodes.singleOrNull { sameLayoutCandidate(node, it) }
             val newNodeBounds = newNode?.let { KeyboardImageFallbackPolicy.bounds(it.bounds) }
-            val imageOnlyUnchanged = !node.keyboardImageCandidate || newProof.pixelHash == proof.pixelHash
+            val oldTarget = proof.map(rect)
+            val newTarget = newProof.map(rect)
 
             val equivalent = newer.epoch == observation.epoch &&
                 freshFrame.reason == null && !freshFrame.truncated && !freshFrame.navigationOnly &&
@@ -2467,10 +2519,12 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 newNode != null &&
                 newNodeBounds != null &&
                 VisualKeyboardPolicy.identifyCandidate(newNode, ime) == key &&
-                newProof.map(rect)?.let(newNodeBounds::contains) == true &&
-                imageOnlyUnchanged
+                newTarget?.let(newNodeBounds::contains) == true
 
             if (!equivalent) return failRenewal("keyboard_layout_environment_changed")
+            if (oldTarget == null || oldTarget != newTarget ||
+                proof.pixelHash.isBlank() || proof.pixelHash != newProof.pixelHash)
+                return failRenewal("keyboard_layout_reconfirmation_required")
 
             val reboundInput = buildJsonObject {
                 for ((k, v) in input) {

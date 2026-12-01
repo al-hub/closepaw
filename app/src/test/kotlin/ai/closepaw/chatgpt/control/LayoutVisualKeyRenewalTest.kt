@@ -52,6 +52,9 @@ class LayoutVisualKeyRenewalTest {
         var oneShotShiftAutoReturn = false
         var freezeLayoutSwitch = false
         var nextCaptureFailsWith: String? = null
+        var nextPixelHash: String? = null
+        var onNextFrameCapture: (() -> Unit)? = null
+        var nextFrameReason: String? = null
         var reuseProofIdOnNextCapture: String? = null
         var nextCaptureProofAgeOffsetMs = 0L
         var nextCaptureDisclosedAllowed = true
@@ -205,7 +208,9 @@ class LayoutVisualKeyRenewalTest {
             override suspend fun capture(): ControlFrame {
                 frameCaptures++
                 if (frameCaptures == 2) onBeforeSecondCapture?.invoke()
+                onNextFrameCapture?.also { onNextFrameCapture = null }?.invoke()
                 return ControlFrame(
+                    reason = nextFrameReason.also { nextFrameReason = null },
                     packageName = "com.android.chrome",
                     windowId = 10,
                     fingerprint = "${editor.text}/$state/$windowContext/$touchContext/$configRevision/$hanEngBounds/${editor.selectionEnd}",
@@ -236,7 +241,7 @@ class LayoutVisualKeyRenewalTest {
                 nowMs += capturePostDelayMs
                 val base = VisualTargetProof(
                     image = ScreenImage(1200, 150, "image/jpeg", byteArrayOf(1, 2, 3), ScreenImageSource.ACCESSIBILITY_SCREENSHOT),
-                    pixelHash = "kb-pixels-$state",
+                    pixelHash = nextPixelHash.also { nextPixelHash = null } ?: "kb-pixels-$state",
                     window = frameBounds,
                     context = "context",
                     at = proofAt,
@@ -455,6 +460,109 @@ class LayoutVisualKeyRenewalTest {
         assertTrue(enSeq.summary, enSeq.success)
         assertEquals("가ab", f.editor.text)
         assertEquals(3, f.editor.selectionEnd)
+    }
+
+    private suspend fun Fixture.typeKeys(
+        text: String,
+        prefix: String?,
+        witnesses: List<String>,
+        keys: List<Triple<Int, String, String>>,
+    ): OperationResult {
+        val proof = control.observe(includeImage = true, imageScope = "keyboard",
+            keyboardSequenceLabels = (keys.map { it.second } + witnesses).distinct())
+        assertTrue(proof.summary, proof.success)
+        return control.visualKeySequence(buildJsonObject {
+            put("session_id", active.id)
+            put("observation_id", proof.data["observation_id"]!!.jsonPrimitive.content)
+            put("visual_id", (proof.data["visual"] as JsonObject)["visual_id"]!!.jsonPrimitive.content)
+            put("visual_target_confirmed", true)
+            put("reuse_key_map", true)
+            put("text", text)
+            prefix?.let { put("expected_prefix", it) }
+            if (witnesses.isNotEmpty()) put("layout_witness_labels", JsonArray(witnesses.map { JsonPrimitive(it) }))
+            put("steps", buildJsonArray {
+                keys.forEach { (id, label, bounds) ->
+                    add(buildJsonObject {
+                        put("node_id", id)
+                        put("label", label)
+                        put("image_rect", rectOf(bounds))
+                    })
+                }
+            })
+        })
+    }
+
+    @Test
+    fun noTouchRenewalRefusalRequiresFreshEditorAndNewConfirmationBeforeResuming() = runBlocking {
+        for (scenario in listOf("pixel_change", "capture_error", "missing_frame", "invalidated", "consent_changed")) {
+            val f = Fixture()
+            val ko = f.typeKeys("가", null, emptyList(),
+                listOf(Triple(100, "ㄱ", "0 20 50 60"), Triple(101, "ㅏ", "60 20 110 60")))
+            assertTrue("$scenario: ${ko.summary}", ko.success)
+            val nativeBoundary = scenario == "capture_error"
+            if (nativeBoundary) f.capturePostDelayMs = 800L
+            val anchor = f.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "한/영")
+            assertTrue(anchor.summary, anchor.success)
+            if (nativeBoundary) {
+                f.nativePreScanDelayMs = 722L
+                f.nextCaptureFailsWith = "screenshot_conversion_failed"
+                f.nowMs += 8_634L
+            } else {
+                f.nextPixelHash = "changed-semantic-key-proof"
+                f.nowMs += 12_000L
+                if (scenario in setOf("missing_frame", "invalidated", "consent_changed")) {
+                    // First capture belongs to renewal. The next is the post-refusal editor recheck.
+                    f.onNextFrameCapture = {
+                        f.onNextFrameCapture = {
+                            when (scenario) {
+                                "missing_frame" -> f.nextFrameReason = "fixture_no_frame"
+                                "invalidated" -> f.control.invalidate()
+                                "consent_changed" -> {
+                                    ImageRevocationAuthority.revokeConsent()
+                                    ImageRevocationAuthority.grantConsent()
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+            val checksBefore = f.nativeChecks
+            val touchesBefore = f.touchedLabels.toList()
+            val failed = f.control.action(f.actionInput(anchor, f.hanEngNode()))
+            assertFalse("$scenario: ${failed.summary}", failed.success)
+            assertEquals(if (nativeBoundary) "keyboard_layout_proof_renewal_failed"
+                else "keyboard_layout_reconfirmation_required",
+                failed.data["reason_code"]?.jsonPrimitive?.content)
+            assertEquals(false, failed.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(false, failed.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(if (nativeBoundary) 1 else 0, f.nativeChecks - checksBefore)
+            assertEquals(touchesBefore, f.touchedLabels)
+            assertEquals("가", f.editor.text)
+            assertEquals(1, f.editor.selectionStart)
+            assertEquals(1, f.editor.selectionEnd)
+            val stale = f.control.action(f.actionInput(anchor, f.hanEngNode()))
+            assertEquals("observation_required", stale.data["reason_code"]?.jsonPrimitive?.content)
+
+            f.nativePreScanDelayMs = 0L
+            f.capturePostDelayMs = 0L
+            val fresh = f.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "한/영")
+            assertTrue(fresh.summary, fresh.success)
+            val transitioned = f.control.action(f.actionInput(fresh, f.hanEngNode()))
+            assertTrue(transitioned.summary, transitioned.success)
+            assertEquals(touchesBefore + "한/영", f.touchedLabels)
+            val continuation = f.typeKeys("ab", "가", listOf("a", "q"),
+                listOf(Triple(100, "a", "0 20 50 60"), Triple(102, "b", "120 20 170 60")))
+            if (scenario == "pixel_change" || scenario == "capture_error") {
+                assertTrue("$scenario: ${continuation.summary}", continuation.success)
+                assertEquals("가ab", f.editor.text)
+            } else {
+                assertEquals("keyboard_sequence_prefix_unverified",
+                    continuation.data["reason_code"]?.jsonPrimitive?.content)
+                assertEquals("가", f.editor.text)
+                assertEquals(touchesBefore + "한/영", f.touchedLabels)
+            }
+        }
     }
 
     @Test
