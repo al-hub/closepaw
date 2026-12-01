@@ -17,6 +17,9 @@ class KeyboardKeyPolicyTest {
         assertEquals(KeyboardKeyPolicy.Kind.SUBMIT, key("보내기")?.kind)
         assertEquals(KeyboardKeyPolicy.Kind.LAYOUT, key("Shift")?.kind)
         assertEquals(KeyboardKeyPolicy.Kind.LAYOUT, key("한/영")?.kind)
+        assertEquals(KeyboardKeyPolicy.Kind.LAYOUT, key("!#1")?.kind)
+        assertEquals(KeyboardKeyPolicy.Kind.LAYOUT, key("가나다")?.kind)
+        assertEquals(KeyboardKeyPolicy.Kind.LAYOUT, key("한글")?.kind)
         assertEquals(KeyboardKeyPolicy.Kind.SPACE, key("공백")?.kind)
     }
     @Test fun exactLiteralPredictionPreservesBothSidesAndDeletesCodePoint() {

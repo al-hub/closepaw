@@ -14,6 +14,8 @@ internal class KeyboardScanDiagnostics {
     // Counts only: not native touch authority and never inferred from geometry.
     private var caseSwitchSemanticNodes = 0
     private var caseSwitchNativeRecognized = 0
+    private var symbolSwitchSemanticNodes = 0
+    private var returnToTextSemanticNodes = 0
     private val classes = linkedMapOf<String, Int>()
     private val candidates = mutableListOf<JsonObject>()
     private var omittedCandidates = 0
@@ -51,10 +53,15 @@ internal class KeyboardScanDiagnostics {
         // Count allowlisted case-switch labels across the FULL traversal. The
         // presented candidate list is capped at 40, often before the bottom row.
         // No role is inferred from a missing/anonymous native label.
-        if (recognizedSemantic.kind == KeyboardKeyPolicy.Kind.LAYOUT &&
-            recognizedSemantic.label.lowercase() in setOf("shift", "caps lock", "⇧", "⇪")) {
-            caseSwitchSemanticNodes++
-            if (accepted) caseSwitchNativeRecognized++
+        if (recognizedSemantic.kind == KeyboardKeyPolicy.Kind.LAYOUT) {
+            when (recognizedSemantic.label.lowercase()) {
+                "shift", "caps lock", "⇧", "⇪" -> {
+                    caseSwitchSemanticNodes++
+                    if (accepted) caseSwitchNativeRecognized++
+                }
+                "?123", "!#1", "123", "#+=" -> symbolSwitchSemanticNodes++
+                "abc", "가나다", "한글", "한국어", "영어" -> returnToTextSemanticNodes++
+            }
         }
         if (candidates.size >= 40) { omittedCandidates++; return }
         candidates.add(buildJsonObject {
@@ -67,6 +74,8 @@ internal class KeyboardScanDiagnostics {
         put("text_entry_keys", textEntry); put("recognized_keys", recognized)
         put("case_switch_semantic_nodes", caseSwitchSemanticNodes)
         put("case_switch_native_recognized", caseSwitchNativeRecognized)
+        put("symbol_switch_semantic_nodes", symbolSwitchSemanticNodes)
+        put("return_to_text_semantic_nodes", returnToTextSemanticNodes)
         put("classes", buildJsonObject { classes.forEach { (name, count) -> put(name, count) } })
         put("diagnostic_only", true)
         put("candidate_list_limit", 40)

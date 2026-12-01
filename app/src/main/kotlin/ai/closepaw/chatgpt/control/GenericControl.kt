@@ -339,7 +339,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                     KeyboardKeyPolicy.Kind.LAYOUT
             } == true
         if (isLayout) {
-            val result = actionNative(input, observation)
+            val result = layoutVisualKeyAction(input, observation)
             val after = current?.verificationFrame
             if (checkpoint != null && result.success && after != null &&
                 KeyboardEditorContinuity.sameFocusedEditor(checkpoint.frame, after, allowAnonymousResize = false) &&
@@ -2109,7 +2109,15 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 targetNode != null && dispatchCtx.imageOnly == targetNode.keyboardImageCandidate &&
                 expectedLabelMatches
             if (input["visual_id"]?.jsonPrimitive?.content != proof.id || !(externalConfirmed || autonomousConfirmed) ||
-                now() - proof.at !in 0L..VisualActionPolicy.maxProofAgeMs(proof)) return failure("visual_proof_invalid_or_expired")
+                now() - proof.at !in 0L..VisualActionPolicy.maxProofAgeMs(proof)) {
+                return failure(
+                    "visual_proof_invalid_or_expired",
+                    extra = buildJsonObject {
+                        put("observation_age_ms", (started - observation.at).coerceAtLeast(0))
+                        put("proof_age_ms", (started - proof.at).coerceAtLeast(0))
+                    },
+                )
+            }
         }
         val id = input["node_id"]?.jsonPrimitive?.intOrNull
         val node = frame.nodes.singleOrNull { it.id == id }
@@ -2212,6 +2220,7 @@ internal class GenericControl(private val port: ControlPort, private val allowed
                 if (action == "input" && input["clipboard_consent"]?.jsonPrimitive?.booleanOrNull == true)
                     put("clipboard_policy", "explicit_replace_no_automatic_restore")
                 put("observation_age_ms", (started - observation.at).coerceAtLeast(0))
+                frame.visual?.let { put("proof_age_ms", (started - it.at).coerceAtLeast(0)) }
                 put("validation_scope", GenericControlActionPolicy.validationScope(action))
                 put("reason_code", resultReason)
                 if (resultReason == VISUAL_SOURCE_REFUSED)
@@ -2306,11 +2315,226 @@ internal class GenericControl(private val port: ControlPort, private val allowed
             current?.let { put("observation_id", it.id) }
         })
     }
+    private suspend fun layoutVisualKeyAction(input: JsonObject, observation: Observation): OperationResult {
+        val anchorProof = observation.frame.visual
+        val anchorNode = observation.frame.nodes.singleOrNull { it.id == input["node_id"]?.jsonPrimitive?.intOrNull }
+        val anchorIme = observation.verificationFrame.keyboard?.takeIf { it.readAllowed && it.interactAllowed }
+        val anchorEditor = observation.verificationFrame.inputTarget
+        val imageLabel = (input["image_key_label"] as? JsonPrimitive)?.contentOrNull
+        val externalConfirmed = input["visual_target_confirmed"]?.jsonPrimitive?.booleanOrNull == true
+        val dispatchCtx = kotlinx.coroutines.currentCoroutineContext()[AutonomousKeyboardDispatchContext]
+        val requestedSessionId = input["session_id"]?.jsonPrimitive?.contentOrNull
+        val anchorSession = port.session()
+        val consentEpoch = ai.closepaw.security.ImageRevocationAuthority.currentEpoch
+        val anchorKey = if (anchorNode != null && anchorIme != null) {
+            VisualKeyboardPolicy.identifyCandidate(anchorNode, anchorIme)
+        } else null
+        val proposal = (input["image_rect"] as? JsonArray)
+            ?.takeIf { it.size == 4 }
+            ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+            ?.takeIf { it.size == 4 }
+            ?.let { TapBounds(it[0], it[1], it[2], it[3]).takeIf(TapBounds::valid) }
+
+        fun sessionStillValid(): Boolean =
+            allowed() &&
+                anchorSession != null &&
+                port.session() === anchorSession &&
+                anchorSession.explicit &&
+                anchorSession.state == ControlSession.State.ACTIVE &&
+                anchorSession.epoch == observation.epoch &&
+                (requestedSessionId == null || anchorSession.id == requestedSessionId)
+
+        fun consentStillValid(): Boolean =
+            ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consentEpoch &&
+                ai.closepaw.security.ImageRevocationAuthority.isConsentStillValid(consentEpoch)
+
+        fun canRenewExpiredAnchor(): Boolean {
+            if (dispatchCtx != null || !externalConfirmed) return false
+            if (!port.validatesAtNativeBoundary) return false
+            if (anchorProof == null || anchorNode == null || anchorIme == null || anchorEditor == null || proposal == null) return false
+            if (anchorKey?.kind != KeyboardKeyPolicy.Kind.LAYOUT) return false
+            if (input["visual_id"]?.jsonPrimitive?.contentOrNull != anchorProof.id) return false
+            if (anchorProof.scope != "keyboard" || anchorProof.sourceDisplayId != 0) return false
+            if (now() - observation.at !in 0L..60_000L) return false
+            if (now() - anchorProof.at <= VisualActionPolicy.maxProofAgeMs(anchorProof)) return false
+            if (chainActions >= 20 || now() - chainStarted !in 0L..180_000L || noProgress >= 3) return false
+            if (!sessionStillValid() || !consentStillValid()) return false
+            if (anchorProof.sourceFailure(VisualSourceStage.ACTION_VALIDATION) != null || !anchorProof.sourceDisclosureAllowed()) return false
+            if (VisualKeyboardPolicy.proofOwnerRefusal(anchorProof, anchorIme) != null) return false
+            if (!anchorEditor.focused || !anchorEditor.editable || !anchorEditor.enabled || anchorEditor.password ||
+                anchorEditor.sourcePackage != observation.verificationFrame.packageName ||
+                anchorEditor.sourceWindowId != observation.verificationFrame.windowId ||
+                InputPayloadPolicy.sensitive(anchorEditor.text)) return false
+            if (!anchorNode.enabled || anchorNode.password ||
+                anchorNode.sourceWindowId != anchorIme.windowId || anchorNode.sourcePackage != anchorIme.packageName) return false
+            if (!anchorNode.keyboardImageCandidate && anchorNode.keyboardKey.isEmpty()) return false
+            if (VisualKeyboardPolicy.refusal(observation.verificationFrame, anchorNode, "keyboard", imageLabel, input) != null) return false
+            val anchorBounds = KeyboardImageFallbackPolicy.bounds(anchorNode.bounds) ?: return false
+            if (anchorProof.map(proposal)?.let(anchorBounds::contains) != true) return false
+            return true
+        }
+
+        fun sameLayoutCandidate(a: ControlNode, b: ControlNode): Boolean =
+            a.bounds == b.bounds &&
+                a.sourceWindowId == b.sourceWindowId &&
+                a.sourcePackage == b.sourcePackage &&
+                a.keyboardKey == b.keyboardKey &&
+                a.text == b.text &&
+                a.description == b.description &&
+                a.className == b.className &&
+                a.visualKeyCandidate == b.visualKeyCandidate &&
+                a.keyboardImageCandidate == b.keyboardImageCandidate &&
+                a.visualKeyChildCount == b.visualKeyChildCount &&
+                a.clickable == b.clickable &&
+                a.textEntryKey == b.textEntryKey &&
+                b.enabled && !b.password
+
+        suspend fun renewAndExecuteOnce(trigger: String): OperationResult {
+            val proof = checkNotNull(anchorProof)
+            val node = checkNotNull(anchorNode)
+            val ime = checkNotNull(anchorIme)
+            val key = checkNotNull(anchorKey)
+            val rect = checkNotNull(proposal)
+            val triggerNow = now()
+            val initialProofAgeMs = (triggerNow - proof.at).coerceAtLeast(0L)
+            val initialObsAgeMs = (triggerNow - observation.at).coerceAtLeast(0L)
+
+            fun failRenewal(reason: String, observationReason: String? = null): OperationResult {
+                VisualImageCache.remove(current?.frame?.visual?.id)
+                current = null
+                return failure(
+                    reason,
+                    extra = buildJsonObject {
+                        put("observation_age_ms", initialObsAgeMs)
+                        put("proof_age_ms", initialProofAgeMs)
+                        put("initial_proof_age_ms", initialProofAgeMs)
+                        put("initial_proof_reason_code", "image_expired")
+                        put("initial_proof_renewals", 1)
+                        put("layout_renewal_trigger", trigger)
+                        observationReason?.let { put("observation_reason_code", it) }
+                    },
+                )
+            }
+
+            VisualImageCache.remove(proof.id)
+            current = null
+
+            val read = if (node.keyboardImageCandidate) {
+                observe(includeImage = true, imageScope = "keyboard", filter = "keyboard_image_candidate")
+            } else {
+                observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = node.keyboardKey)
+            }
+            if (!read.success) {
+                val obsReason = (read.data["reason_code"] as? JsonPrimitive)?.contentOrNull
+                return failRenewal("keyboard_layout_proof_renewal_failed", obsReason)
+            }
+            if (!sessionStillValid()) return failRenewal("control_session_changed_observe_again")
+            if (!consentStillValid()) return failRenewal("screen_share_revoked")
+
+            val newer = current ?: return failRenewal("keyboard_observation_lost")
+            val newProof = newer.frame.visual ?: return failRenewal("keyboard_visual_required")
+            val freshFrame = newer.verificationFrame
+            val anchorFrame = observation.verificationFrame
+            val newNode = newer.frame.nodes.singleOrNull { sameLayoutCandidate(node, it) }
+            val newNodeBounds = newNode?.let { KeyboardImageFallbackPolicy.bounds(it.bounds) }
+            val imageOnlyUnchanged = !node.keyboardImageCandidate || newProof.pixelHash == proof.pixelHash
+
+            val equivalent = newer.epoch == observation.epoch &&
+                freshFrame.reason == null && !freshFrame.truncated && !freshFrame.navigationOnly &&
+                freshFrame.packageName == anchorFrame.packageName &&
+                freshFrame.windowId == anchorFrame.windowId &&
+                freshFrame.foregroundWindowId == anchorFrame.foregroundWindowId &&
+                freshFrame.windowContext.isNotBlank() && freshFrame.windowContext == anchorFrame.windowContext &&
+                freshFrame.touchContext.isNotBlank() && freshFrame.touchContext == anchorFrame.touchContext &&
+                freshFrame.configurationRevision == anchorFrame.configurationRevision &&
+                freshFrame.keyboard == ime && freshFrame.keyboard.readAllowed && freshFrame.keyboard.interactAllowed &&
+                KeyboardEditorContinuity.sameFocusedEditor(anchorFrame, freshFrame, allowAnonymousResize = false) &&
+                KeyboardEditorContinuity.sameValue(anchorFrame, freshFrame) &&
+                newProof.id != proof.id &&
+                newProof.scope == "keyboard" &&
+                newProof.sourceDisplayId == 0 &&
+                newProof.sourceImeWindowId == proof.sourceImeWindowId &&
+                (proof.displayGeneration < 0L || newProof.displayGeneration >= proof.displayGeneration) &&
+                newProof.window == proof.window &&
+                newProof.rotation == proof.rotation &&
+                newProof.imeBounds == proof.imeBounds &&
+                newProof.image.width == proof.image.width &&
+                newProof.image.height == proof.image.height &&
+                now() - newProof.at in 0L..VisualActionPolicy.maxProofAgeMs(newProof) &&
+                newProof.sourceFailure(VisualSourceStage.ACTION_VALIDATION) == null &&
+                newProof.sourceDisclosureAllowed() &&
+                VisualKeyboardPolicy.proofOwnerRefusal(newProof, ime) == null &&
+                newNode != null &&
+                newNodeBounds != null &&
+                VisualKeyboardPolicy.identifyCandidate(newNode, ime) == key &&
+                newProof.map(rect)?.let(newNodeBounds::contains) == true &&
+                imageOnlyUnchanged
+
+            if (!equivalent) return failRenewal("keyboard_layout_environment_changed")
+
+            val reboundInput = buildJsonObject {
+                for ((k, v) in input) {
+                    when (k) {
+                        "observation_id" -> put(k, newer.id)
+                        "visual_id" -> put(k, newProof.id)
+                        "node_id" -> put(k, newNode!!.id)
+                        else -> put(k, v)
+                    }
+                }
+            }
+            if (VisualKeyboardPolicy.refusal(freshFrame, newNode!!, "keyboard", imageLabel, reboundInput) != null) {
+                return failRenewal("keyboard_layout_environment_changed")
+            }
+
+            val renewedResult = actionNative(reboundInput, newer)
+            return renewedResult.copy(
+                data = buildJsonObject {
+                    for ((k, v) in renewedResult.data) put(k, v)
+                    put("initial_proof_age_ms", initialProofAgeMs)
+                    put("initial_proof_reason_code", "image_expired")
+                    put("initial_proof_renewals", 1)
+                    put("layout_renewal_trigger", trigger)
+                },
+            )
+        }
+
+        // Trigger 1: proof already exceeded the 10s TTL on entry while the 60s observation is still live.
+        if (canRenewExpiredAnchor()) {
+            return renewAndExecuteOnce("pre_dispatch")
+        }
+
+        val prevNoProgress = noProgress
+        val prevChainActions = chainActions
+        val firstResult = actionNative(input, observation)
+        val afterFirstNoProgress = noProgress
+        val afterFirstChainActions = chainActions
+        val firstAttempted = firstResult.data["action_attempted"]?.jsonPrimitive?.booleanOrNull
+        val firstUnknown = firstResult.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull
+        val firstReason = firstResult.data["reason_code"]?.jsonPrimitive?.contentOrNull
+
+        // Trigger 2: proof crossed the 10s TTL inside native pre-touch validation with confirmed zero touch.
+        if (!firstResult.success &&
+            firstAttempted == false &&
+            firstUnknown == false &&
+            firstReason == "visual_proof_invalid_or_expired"
+        ) {
+            noProgress = prevNoProgress
+            chainActions = prevChainActions
+            if (canRenewExpiredAnchor()) {
+                return renewAndExecuteOnce("native_boundary")
+            }
+            noProgress = afterFirstNoProgress
+            chainActions = afterFirstChainActions
+        }
+        return firstResult
+    }
+
     private fun canReadVisual(id: String?, epoch: Long?) = allowed() && port.session()?.id == id &&
         port.session()?.epoch == epoch && port.session()?.state == ControlSession.State.ACTIVE &&
         current?.frame?.let(port::visualDisclosureAllowed) == true
     private fun failure(reason: String, validationScope: String? = null, diagnostics: JsonObject? = null,
-        visualSourceFailure: VisualSourceFailure? = null) = OperationResult(success = false, summary = reason,
+        visualSourceFailure: VisualSourceFailure? = null, extra: JsonObject? = null) = OperationResult(success = false, summary = reason,
         data = buildJsonObject { put("reason_code", reason); put("action_attempted", false); put("outcome_unknown", false); validationScope?.let { put("validation_scope", it) }
-            diagnostics?.let { put("window_diagnostics", it) }; visualSourceFailure?.let { put("visual_source_failure", it.json()) } })
+            diagnostics?.let { put("window_diagnostics", it) }; visualSourceFailure?.let { put("visual_source_failure", it.json()) }
+            extra?.forEach { (k, v) -> put(k, v) } })
 }

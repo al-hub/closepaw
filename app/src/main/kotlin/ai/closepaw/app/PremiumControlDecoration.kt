@@ -56,17 +56,17 @@ internal open class PremiumControlDecoration(
     internal fun screenshotMask(): Region {
         getLocationOnScreen(position)
         val left=position[0]; val top=position[1]
-        val outer=Rect(left,top,left+width,top+height)
-        val margin=kotlin.math.ceil(40*density.toDouble()).toInt()
-        val region=Region(outer)
-        val inner=Rect(outer).apply { inset(margin,margin) }
-        if (!inner.isEmpty) region.op(inner,Region.Op.DIFFERENCE)
+        val region=Region()
+        for (r in PremiumControlDecorationMaskPolicy.borderMaskRects(left, top, width, height, density)) {
+            region.op(Rect(r.left, r.top, r.right, r.bottom), Region.Op.UNION)
+        }
+        val effectMargin = PremiumControlDecorationMaskPolicy.effectMarginPx(density)
         fun mask(rect: RectF, padding: Int) {
             val covered=Rect(); rect.roundOut(covered); covered.inset(-padding,-padding)
             region.op(covered,Region.Op.UNION)
         }
-        target?.let { mask(it,margin) }
-        effect?.let { mask(it.bounds,margin) }
+        target?.let { mask(it, effectMargin) }
+        effect?.let { mask(it.bounds, effectMargin) }
         return region
     }
     override fun onDraw(canvas: Canvas) {

@@ -29,8 +29,21 @@ class KeyboardScanDiagnosticsTest {
         assertEquals(40, result.getValue("candidates").jsonArray.size)
         assertEquals(3, result.getValue("case_switch_semantic_nodes").jsonPrimitive.int)
         assertEquals(1, result.getValue("case_switch_native_recognized").jsonPrimitive.int)
+        assertEquals(0, result.getValue("symbol_switch_semantic_nodes").jsonPrimitive.int)
+        assertEquals(0, result.getValue("return_to_text_semantic_nodes").jsonPrimitive.int)
         assertNull(KeyboardKeyPolicy.identify("Shift", "", "android.view.ViewGroup", false, false))
         assertTrue(result.getValue("diagnostic_only").jsonPrimitive.boolean)
+    }
+
+    @Test fun symbolAndReturnLayoutSemanticNodesAreCountedWithoutGrantingAuthority() {
+        val scan = KeyboardScanDiagnostics()
+        scan.record("!#1", "", "android.view.ViewGroup", true, true, false, false, false)
+        scan.record("가나다", "", "android.view.ViewGroup", true, true, false, false, false)
+        scan.record("ABC", "", "android.widget.Button", true, true, true, true, true)
+        val result = scan.json()
+        assertEquals(1, result.getValue("symbol_switch_semantic_nodes").jsonPrimitive.int)
+        assertEquals(2, result.getValue("return_to_text_semantic_nodes").jsonPrimitive.int)
+        assertEquals(0, result.getValue("case_switch_semantic_nodes").jsonPrimitive.int)
     }
 
     @Test fun missingCaseSwitchLabelIsNotGuessedFromAnAnonymousWrapper() {
