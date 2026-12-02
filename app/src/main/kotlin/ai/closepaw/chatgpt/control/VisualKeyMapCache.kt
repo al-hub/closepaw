@@ -23,6 +23,12 @@ internal class VisualKeyMapCache {
         return maps[layout]?.get(label)
     }
 
+    /** Pure read-only cache lookup: never clears on owner mismatch or mutates LinkedHashMap access order. */
+    fun peek(next: Owner, layout: Layout, label: String): Entry? {
+        if (owner != next) return null
+        return maps.entries.firstOrNull { it.key == layout }?.value?.get(label)
+    }
+
     fun remember(next: Owner, layout: Layout, label: String, entry: Entry): Boolean {
         bind(next)
         val newLayout = layout !in maps

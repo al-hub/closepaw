@@ -16,6 +16,23 @@ internal object KeyboardSequencePixelProof {
         NODE_PIXELS_NOT_DISCLOSED("node_pixels_not_disclosed"),
     }
 
+    /**
+     * Pure deterministic geometry check independent of disclosure masks (no crop recovery or
+     * mask decisions). Used to reject geometrically impossible requests before charging the
+     * initial proof renewal budget.
+     */
+    fun deterministicGeometryFailure(
+        proof: VisualTargetProof,
+        imageRect: TapBounds,
+        node: TapBounds,
+        ime: TapBounds,
+    ): Failure? {
+        val mapped = proof.mapGeometry(imageRect) ?: return Failure.IMAGE_RECT_OUTSIDE_FRAME
+        if (!node.contains(mapped)) return Failure.IMAGE_RECT_OUTSIDE_NODE
+        if (!ime.contains(node)) return Failure.NODE_OUTSIDE_IME
+        return null
+    }
+
     fun failure(proof: VisualTargetProof, imageRect: TapBounds, node: TapBounds, ime: TapBounds,
         requireWholeNode: Boolean = false): Failure? {
         // map() enforces both geometry and the disclosure mask. Split those

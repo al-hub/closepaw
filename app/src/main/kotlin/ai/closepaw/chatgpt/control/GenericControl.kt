@@ -1090,16 +1090,15 @@ internal class GenericControl(
         var initialProofRenewalBudgetUsed: Int? = null
         var initialProofRenewalBudgetMax: Int = InitialProofRenewalLedger.MAX_GOAL_INITIAL_PROOF_RENEWALS
         var initialProofRenewalBudgetReason: String? = null
-        var goalScopeKey: InitialProofRenewalLedger.GoalEditorKey? = null
-        var goalScopeAliasKey: InitialProofRenewalLedger.GoalEditorKey? = null
-        var anonymousEditorScope: InitialProofRenewalLedger.AnonymousEditorScope? = null
+        var editorIdentity: InitialProofRenewalLedger.EditorIdentityDescriptor? = null
+        var admittedLedgerHandle: InitialProofRenewalLedger.GoalLedgerHandle? = null
         fun JsonObjectBuilder.metrics() {
             put("pre_touch_retries", preTouchRetries)
             sharedRecoveryBudget?.let { put("recovery_budget_total", it.used) }
             put("partial_crop_recoveries", partialCropRecoveries)
             put("initial_proof_renewals", initialProofRenewals)
             val renewalBudgetUsed = initialProofRenewalBudgetUsed
-                ?: goalScopeKey?.let { initialProofRenewalLedger.usedFor(it) }
+                ?: editorIdentity?.takeIf { it.primaryKey != null }?.let { initialProofRenewalLedger.usedFor(it) }
             renewalBudgetUsed?.let {
                 put("initial_proof_renewal_budget_used", it)
                 put("initial_proof_renewal_budget_max", initialProofRenewalBudgetMax)
@@ -1135,14 +1134,14 @@ internal class GenericControl(
             val safeStopReason = sanitizeReasonCode(observationReason ?: reason)
             if (firstErrorCode == null) firstErrorCode = safeStopReason
             lastErrorCode = safeStopReason
-            val activeGoalScope = goalScopeKey
+            val activeIdentity = editorIdentity
             if (unknown || pendingStepState == PendingKeyStepState.DISPATCHED_UNCONFIRMED) {
-                initialProofRenewalLedger.markUnknown(activeGoalScope, goalScopeAliasKey, anonymousEditorScope)
-            } else if (reuseMaps && activeGoalScope != null && confirmed > 0) {
-                initialProofRenewalLedger.recordConfirmedProgress(activeGoalScope, confirmed)
+                initialProofRenewalLedger.markUnknown(activeIdentity, admittedLedgerHandle)
+            } else if (reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
+                initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed)
             }
-            if (activeGoalScope != null) {
-                initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(activeGoalScope)
+            if (activeIdentity?.primaryKey != null) {
+                initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(activeIdentity)
             }
             emitKeyCheckpoint(pendingStepState, pendingKeyIndex, "sequence_stopped", outcomeUnknown = unknown)
             VisualImageCache.remove(current?.frame?.visual?.id)
@@ -1193,17 +1192,20 @@ internal class GenericControl(
         fun sameImageConsent() = ai.closepaw.security.ImageRevocationAuthority.currentEpoch == consent
         liveSessionCheck = ::sessionCurrent
         liveConsentCheck = ::sameImageConsent
-        goalScopeKey = InitialProofRenewalLedger.resolveGoalEditorKey(original.verificationFrame)
-        goalScopeAliasKey = InitialProofRenewalLedger.resolveGoalEditorAliasKey(original.verificationFrame)
-        anonymousEditorScope = InitialProofRenewalLedger.resolveAnonymousEditorScope(original.verificationFrame)
-        goalScopeKey?.let { scope ->
-            initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(scope)
+        editorIdentity = InitialProofRenewalLedger.resolveEditorIdentity(original.verificationFrame)
+        val initialIdentity = editorIdentity
+        if (initialIdentity?.primaryKey != null) {
+            initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(initialIdentity)
         }
-        val initialAnonScope = anonymousEditorScope
-        if (reuseMaps && goalScopeKey == null && initialAnonScope != null &&
-            initialProofRenewalLedger.isScopeUnknownLocked(null, null, initialAnonScope)) {
-            initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
-            return stop("keyboard_goal_unknown_locked")
+        if (reuseMaps && initialIdentity != null) {
+            if (initialIdentity.primaryKey == null && initialIdentity.duplicateResourceKey != null) {
+                initialProofRenewalLedger.recordObservedAmbiguity(initialIdentity)
+            }
+            if (initialIdentity.primaryKey == null &&
+                initialProofRenewalLedger.isScopeUnknownLocked(initialIdentity)) {
+                initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
+                return stop("keyboard_goal_unknown_locked")
+            }
         }
         fun stopForClaimRejection(
             fallbackReason: String,
@@ -1288,44 +1290,154 @@ internal class GenericControl(
                 return stop("keyboard_visual_owner_unverified")
             val anchorEditor = anchor.verificationFrame.inputTarget
                 ?: return stop("keyboard_input_target_unverified")
-            if (!anchorEditor.focused || !anchorEditor.editable || !anchorEditor.enabled ||
+            if (anchorEditor.id != anchor.frame.inputTargetId || !anchorEditor.focused ||
+                !anchorEditor.editable || !anchorEditor.focusable || !anchorEditor.enabled ||
                 anchorEditor.password || anchorEditor.sourcePackage != anchor.verificationFrame.packageName ||
                 anchorEditor.sourceWindowId != anchor.verificationFrame.windowId)
                 return stop("keyboard_input_target_unverified")
-            val retryLabels = input["text"]?.jsonPrimitive?.contentOrNull
-                ?.let(HangulKeyComposer::labels)?.distinct() ?: emptyList()
-            if (retryLabels.size !in 1..6 || retryLabels.any { VisualSequenceCandidates.literal(it) == null })
-                return stop("keyboard_sequence_literal_only")
-            val anchorCandidates = VisualSequenceCandidates.select(anchor.verificationFrame, retryLabels)
-            if (anchorCandidates.size != retryLabels.size) return stop("keyboard_sequence_candidate_not_unique")
-            if (anchorCandidates.any { it.id !in originallyDisclosedNodeIds })
-                return stop("keyboard_sequence_candidate_undisclosed")
-            if (now() - anchor.at !in 0L..60_000L) return stop("observation_expired")
-            val fullLabels = input["text"]?.jsonPrimitive?.contentOrNull
-                ?.let(HangulKeyComposer::labels) ?: emptyList()
-            val submittedSteps = input["steps"] as? JsonArray
+            val prePrefix = (input["expected_prefix"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (prePrefix == null) {
+                if (anchorEditor.text.isNotEmpty() || anchorEditor.selectionStart != 0 || anchorEditor.selectionEnd != 0)
+                    return stop("keyboard_empty_editor_required")
+            } else {
+                val checkpoint = keyboardCheckpoint
+                if (!reuseMaps || prePrefix.isEmpty() || anchorEditor.text != prePrefix ||
+                    anchorEditor.selectionStart != prePrefix.length || anchorEditor.selectionEnd != prePrefix.length ||
+                    checkpoint == null || checkpoint.session != session.id || checkpoint.epoch != session.epoch ||
+                    checkpoint.consent != consent || !KeyboardEditorContinuity.sameFocusedEditor(
+                        checkpoint.frame, anchor.verificationFrame, allowAnonymousResize = false) ||
+                    !KeyboardEditorContinuity.sameValue(checkpoint.frame, anchor.verificationFrame))
+                    return stop("keyboard_sequence_prefix_unverified")
+            }
+            val preText = (input["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return stop("keyboard_text_required")
+            val prePlan = UnifiedInputPolicy.plan(anchorEditor, preText, "keyboard", if (prePrefix == null) "empty" else "insert", false)
+            if (prePlan.refusal != null) return stop(prePlan.refusal)
+            val fullLabels = HangulKeyComposer.labels(preText)
+            val preExpectedFinalText = if (prePrefix == null) prePlan.resultText else
+                fullLabels.fold(anchorEditor.text) { cur, lbl ->
+                    if (lbl == "Space") cur + " " else HangulKeyComposer.append(cur, lbl)
+                }
+            if (preExpectedFinalText.length > 2000 || InputPayloadPolicy.sensitive(preExpectedFinalText))
+                return stop("sensitive_input_refused")
+            val rawPreSteps = input["steps"]
+            val submittedSteps: JsonArray? = when {
+                rawPreSteps == null || rawPreSteps is JsonNull -> null
+                rawPreSteps is JsonArray -> rawPreSteps
+                else -> return stop("keyboard_sequence_step_invalid")
+            }
             if (!reuseMaps && submittedSteps == null) return stop("keyboard_steps_required")
             if (fullLabels.size !in (if (reuseMaps) 1 else 2)..6 ||
                 (submittedSteps != null && submittedSteps.size != fullLabels.size)) {
                 return stop("keyboard_sequence_limit")
             }
-            val renewalScope = goalScopeKey ?: return stop("keyboard_input_target_unverified")
+            if (fullLabels.any { VisualSequenceCandidates.literal(it) == null })
+                return stop("keyboard_sequence_literal_only")
+            val retryLabels = fullLabels.distinct()
+            val anchorCandidates = VisualSequenceCandidates.select(anchor.verificationFrame, retryLabels)
+            if (anchorCandidates.size != retryLabels.size) return stop("keyboard_sequence_candidate_not_unique")
+            if (anchorCandidates.any { it.id !in originallyDisclosedNodeIds })
+                return stop("keyboard_sequence_candidate_undisclosed")
+            val anchorByLabel = retryLabels.zip(anchorCandidates).toMap()
+            val rawPreWitnesses = input["layout_witness_labels"]
+            val preWitnesses: List<String>? = when {
+                rawPreWitnesses == null || rawPreWitnesses is JsonNull -> null
+                rawPreWitnesses is JsonArray -> rawPreWitnesses.map { elem ->
+                    (elem as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        ?: return stop("keyboard_sequence_layout_witness_mismatch")
+                }
+                else -> return stop("keyboard_sequence_layout_witness_mismatch")
+            }
+            if (preWitnesses != null && (!reuseMaps || !VisualSequenceCandidates.witnessesLayout(
+                    anchor.verificationFrame, preWitnesses)))
+                return stop("keyboard_sequence_layout_witness_mismatch")
+            val anchorImeBounds = KeyboardImageFallbackPolicy.bounds(anchorProof.imeBounds)
+                ?: return stop("keyboard_sequence_layout_unverified")
+            val anchorLayout = KeyboardTouchLayout.fingerprint(
+                VisualSequenceCandidates.layoutNodes(anchor.verificationFrame), anchorImeBounds, anchorIme)
+            if (anchorLayout.isEmpty()) return stop("keyboard_sequence_layout_unverified")
+            val anchorStableEditor = anchorEditor.nativeEditorId?.takeIf { it.isNotBlank() }?.let { "native:$it" }
+                ?: anchorEditor.resourceId.takeIf { id ->
+                    id.isNotEmpty() && anchor.verificationFrame.nodes.count {
+                        it.resourceId == id && it.className == anchorEditor.className &&
+                            it.sourceWindowId == anchorEditor.sourceWindowId && it.sourcePackage == anchorEditor.sourcePackage
+                    } == 1
+                }?.let { "resource:$it" }
+            val anchorOwner = if (reuseMaps && anchorStableEditor != null) VisualKeyMapCache.Owner(
+                session.id, session.epoch, consent, anchor.frame.configurationRevision,
+                anchor.frame.windowContext, anchorIme, anchorStableEditor, anchorEditor.className)
+                else null
+            val anchorLayoutId = VisualKeyMapCache.Layout(anchorLayout, anchorProof.window, anchorProof.imeBounds,
+                anchorProof.rotation, anchorProof.image.width, anchorProof.image.height)
+            for ((i, label) in fullLabels.withIndex()) {
+                val node: ControlNode
+                val crop: TapBounds
+                if (submittedSteps == null) {
+                    val map = anchorOwner?.let { visualKeyMaps.peek(it, anchorLayoutId, label) }
+                        ?: return stop("keyboard_sequence_key_map_miss")
+                    node = anchorByLabel[label] ?: return stop("keyboard_sequence_candidate_not_unique")
+                    if (KeyboardImageFallbackPolicy.bounds(node.bounds) != map.screenBounds ||
+                        node.keyboardImageCandidate != map.imageOnly) return stop("keyboard_sequence_candidate_changed")
+                    crop = map.crop
+                } else {
+                    val entry = submittedSteps[i] as? JsonObject ?: return stop("keyboard_sequence_step_invalid")
+                    val entryLabel = (entry["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    if (entryLabel != label) return stop("keyboard_sequence_literal_only")
+                    val id = (entry["node_id"] as? JsonPrimitive)?.intOrNull ?: return stop("keyboard_sequence_step_invalid")
+                    if (id !in originallyDisclosedNodeIds) return stop("keyboard_sequence_candidate_undisclosed")
+                    node = anchor.frame.nodes.singleOrNull { it.id == id }
+                        ?: return stop("keyboard_sequence_candidate_undisclosed")
+                    val rawRect = entry["image_rect"] as? JsonArray ?: return stop("keyboard_sequence_step_invalid")
+                    if (rawRect.size != 4) return stop("keyboard_sequence_step_invalid")
+                    val coords = rawRect.map { (it as? JsonPrimitive)?.intOrNull ?: return stop("keyboard_sequence_step_invalid") }
+                    crop = TapBounds(coords[0], coords[1], coords[2], coords[3])
+                }
+                if ((!node.visualKeyCandidate && !node.keyboardImageCandidate) ||
+                    node.sourceWindowId != anchorIme.windowId || node.sourcePackage != anchorIme.packageName)
+                    return stop("keyboard_sequence_candidate_unverified")
+                if (node != anchorByLabel[label]) return stop("keyboard_sequence_candidate_not_unique")
+                val native = if (node.keyboardImageCandidate) KeyboardImageFallbackPolicy.key(label)
+                    else VisualKeyboardPolicy.identifyCandidate(node, anchorIme)
+                if (native?.label != label || native.kind !in
+                    setOf(KeyboardKeyPolicy.Kind.CHARACTER, KeyboardKeyPolicy.Kind.SPACE))
+                    return stop("keyboard_sequence_literal_unverified")
+                VisualKeyboardPolicy.refusal(anchor.verificationFrame, node, "keyboard",
+                    label.takeIf { node.keyboardImageCandidate })?.let { return stop(it) }
+                val nodeBounds = KeyboardImageFallbackPolicy.bounds(node.bounds)
+                    ?: return stop("keyboard_visual_bounds_invalid")
+                KeyboardSequencePixelProof.deterministicGeometryFailure(anchorProof, crop, nodeBounds, anchorImeBounds)?.let { failure ->
+                    pixelFailureStage = failure.code
+                    pixelFailureKey = i + 1
+                    return stop("keyboard_sequence_pixels_unverified")
+                }
+            }
+            if (now() - anchor.at !in 0L..60_000L) return stop("observation_expired")
+            val renewalIdentity = editorIdentity ?: return stop("keyboard_input_target_unverified")
+            if (renewalIdentity.primaryKey == null) {
+                if (renewalIdentity.duplicateResourceKey != null) {
+                    initialProofRenewalLedger.recordObservedAmbiguity(renewalIdentity)
+                    initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT.code
+                    return stop("editor_identity_conflict")
+                }
+                return stop("keyboard_input_target_unverified")
+            }
             if (!sessionCurrent() || !sameImageConsent()) return stop(authorityRevokedReason(), unknown = false)
             // Dedicated no-touch initial_proof_renewal ledger: strictly separate from
             // runtime SequenceRecoveryBudget (max 3/15s) and never refunded on failure.
-            val renewalClaim = initialProofRenewalLedger.claim(
-                renewalScope, anchorEditor, goalScopeAliasKey, anonymousEditorScope,
-            )
+            val renewalClaim = initialProofRenewalLedger.claim(renewalIdentity, anchorEditor)
             initialProofRenewalBudgetUsed = renewalClaim.used
             initialProofRenewalBudgetMax = renewalClaim.max
             initialProofRenewalBudgetReason = renewalClaim.denialReason?.code
             if (!renewalClaim.allowed) {
                 return stop(
-                    if (renewalClaim.denialReason == InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED)
-                        "keyboard_goal_unknown_locked"
-                    else "initial_proof_renewal_budget_exhausted",
+                    when (renewalClaim.denialReason) {
+                        InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
+                        InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT -> "editor_identity_conflict"
+                        else -> "initial_proof_renewal_budget_exhausted"
+                    },
                 )
             }
+            admittedLedgerHandle = renewalClaim.handle
             initialProofRenewals++
             renewals++
             usedFallback = true
@@ -1415,17 +1527,15 @@ internal class GenericControl(
                 !KeyboardEditorContinuity.sameValue(checkpoint.frame, original.verificationFrame))
                 return stop("keyboard_sequence_prefix_unverified")
         }
-        val resolvedGoalScope = goalScopeKey
-        val resolvedAliasScope = goalScopeAliasKey
-        val activeAnonScope = anonymousEditorScope
-            ?: InitialProofRenewalLedger.resolveAnonymousEditorScope(original.verificationFrame).also {
-                anonymousEditorScope = it
+        val activeIdentity = editorIdentity
+            ?: InitialProofRenewalLedger.resolveEditorIdentity(original.verificationFrame).also {
+                editorIdentity = it
             }
-        if (reuseMaps && initialProofRenewalLedger.isScopeUnknownLocked(resolvedGoalScope, resolvedAliasScope, activeAnonScope)) {
+        if (reuseMaps && activeIdentity != null && initialProofRenewalLedger.isScopeUnknownLocked(activeIdentity)) {
             initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
             return stop("keyboard_goal_unknown_locked")
         }
-        val text = input["text"]?.jsonPrimitive?.contentOrNull ?: return stop("keyboard_text_required")
+        val text = (input["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return stop("keyboard_text_required")
         val plan = UnifiedInputPolicy.plan(editor, text, "keyboard", if (prefix == null) "empty" else "insert", false)
         if (plan.refusal != null) return stop(plan.refusal)
         val labels = HangulKeyComposer.labels(text)
@@ -1442,13 +1552,26 @@ internal class GenericControl(
             }
         if (expectedFinalText.length > 2000 || InputPayloadPolicy.sensitive(expectedFinalText))
             return stop("sensitive_input_refused")
-        val submitted = input["steps"] as? JsonArray
+        val rawSteps = input["steps"]
+        val submitted: JsonArray? = when {
+            rawSteps == null || rawSteps is JsonNull -> null
+            rawSteps is JsonArray -> rawSteps
+            else -> return stop("keyboard_sequence_step_invalid")
+        }
         if (!reuseMaps && submitted == null) return stop("keyboard_steps_required")
         if (labels.size !in (if (reuseMaps) 1 else 2)..6 || submitted != null && submitted.size != labels.size)
             return stop("keyboard_sequence_limit")
         val candidates = VisualSequenceCandidates.select(original.verificationFrame, labels)
         val byLabel = labels.distinct().zip(candidates).toMap()
-        val witnesses = (input["layout_witness_labels"] as? JsonArray)?.map { it.jsonPrimitive.content }
+        val rawWitnesses = input["layout_witness_labels"]
+        val witnesses: List<String>? = when {
+            rawWitnesses == null || rawWitnesses is JsonNull -> null
+            rawWitnesses is JsonArray -> rawWitnesses.map { elem ->
+                (elem as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return stop("keyboard_sequence_layout_witness_mismatch")
+            }
+            else -> return stop("keyboard_sequence_layout_witness_mismatch")
+        }
         if (witnesses != null && (!reuseMaps || !VisualSequenceCandidates.witnessesLayout(
                 original.verificationFrame, witnesses)))
             return stop("keyboard_sequence_layout_witness_mismatch")
@@ -1489,8 +1612,9 @@ internal class GenericControl(
                 mapHits++
             } else {
                 val entry = submitted[i] as? JsonObject ?: return stop("keyboard_sequence_step_invalid")
-                if (entry["label"]?.jsonPrimitive?.content != label) return stop("keyboard_sequence_literal_only")
-                val id = entry["node_id"]?.jsonPrimitive?.intOrNull ?: return stop("keyboard_sequence_step_invalid")
+                val entryLabel = (entry["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (entryLabel != label) return stop("keyboard_sequence_literal_only")
+                val id = (entry["node_id"] as? JsonPrimitive)?.intOrNull ?: return stop("keyboard_sequence_step_invalid")
                 if (id !in originallyDisclosedNodeIds) return stop("keyboard_sequence_candidate_undisclosed")
                 val liveId = if (recertifiedNodeIds.isEmpty()) id
                     else recertifiedNodeIds[id] ?: return stop("keyboard_sequence_candidate_undisclosed")
@@ -1498,7 +1622,7 @@ internal class GenericControl(
                     ?: return stop("keyboard_sequence_candidate_undisclosed")
                 val raw = entry["image_rect"] as? JsonArray ?: return stop("keyboard_sequence_step_invalid")
                 if (raw.size != 4) return stop("keyboard_sequence_step_invalid")
-                val coords = raw.map { it.jsonPrimitive.intOrNull ?: return stop("keyboard_sequence_step_invalid") }
+                val coords = raw.map { (it as? JsonPrimitive)?.intOrNull ?: return stop("keyboard_sequence_step_invalid") }
                 crop = TapBounds(coords[0], coords[1], coords[2], coords[3])
             }
             if ((!node.visualKeyCandidate && !node.keyboardImageCandidate) ||
@@ -1573,16 +1697,23 @@ internal class GenericControl(
         // Reserve a ledger slot ONLY for reuse_key_map sequences after all request, layout,
         // candidate, crop, and autonomous proof validations pass so invalid requests and
         // externally confirmed non-reuse sequences never exhaust the 64-goal tracking cap.
-        if (reuseMaps) {
-            resolvedGoalScope?.let { scope ->
-                if (initialProofRenewalLedger.isScopeUnknownLocked(scope, resolvedAliasScope, activeAnonScope)) {
-                    initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
-                    return stop("keyboard_goal_unknown_locked")
+        if (reuseMaps && admittedLedgerHandle == null && activeIdentity != null) {
+            if (activeIdentity.primaryKey != null) {
+                val reserve = initialProofRenewalLedger.reserveOrReject(activeIdentity)
+                initialProofRenewalBudgetUsed = reserve.used
+                if (!reserve.allowed) {
+                    initialProofRenewalBudgetReason = reserve.denialReason?.code
+                    return stop(
+                        when (reserve.denialReason) {
+                            InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
+                            InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT -> "editor_identity_conflict"
+                            else -> "initial_proof_renewal_budget_exhausted"
+                        },
+                    )
                 }
-                if (!initialProofRenewalLedger.reserveOrReject(scope, resolvedAliasScope, activeAnonScope)) {
-                    initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.LEDGER_CAPACITY_EXHAUSTED.code
-                    return stop("initial_proof_renewal_budget_exhausted")
-                }
+                admittedLedgerHandle = reserve.handle
+            } else if (activeIdentity.duplicateResourceKey != null) {
+                initialProofRenewalLedger.recordObservedAmbiguity(activeIdentity)
             }
         }
         if (submitted == null) {
@@ -1895,7 +2026,7 @@ internal class GenericControl(
                 } catch (t: Throwable) {
                     // Conservative: an exception or cancellation during native dispatch cannot prove no touch occurred.
                     pendingStepState = PendingKeyStepState.DISPATCHED_UNCONFIRMED
-                    initialProofRenewalLedger.markUnknown(goalScopeKey, goalScopeAliasKey, anonymousEditorScope)
+                    initialProofRenewalLedger.markUnknown(editorIdentity, admittedLedgerHandle)
                     throw t
                 }
                 lastDispatchElapsedMs = ((System.nanoTime() - dispatchStartedNs) / 1_000_000L).coerceAtLeast(0L)
@@ -2140,9 +2271,11 @@ internal class GenericControl(
         // The final read, not the earlier transient postcondition, owns the next observation.
         publish(finalFrame)
         checkpoint(finalFrame)
-        goalScopeKey?.let { scope ->
-            if (reuseMaps && confirmed > 0) initialProofRenewalLedger.recordConfirmedProgress(scope, confirmed)
-            initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(scope)
+        if (reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
+            initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed)
+        }
+        editorIdentity?.takeIf { it.primaryKey != null }?.let { identity ->
+            initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(identity)
         }
         return OperationResult(summary = "Exact bounded visual keyboard sequence confirmed.",
             data = buildJsonObject {
