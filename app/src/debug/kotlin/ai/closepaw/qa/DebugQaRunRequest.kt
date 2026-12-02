@@ -138,6 +138,42 @@ internal object DebugQaTimeoutBudgets {
 }
 
 /**
+ * Content-free monotonic timing breakdown for Chrome editor preparation.
+ * Never stores URLs, text, node bounds, or untrusted strings.
+ */
+internal data class DebugQaPrepTimings(
+    val prepSettlePauseMs: Long = 0L,
+    val prepCaptureMs: Long = 0L,
+    val prepClickActionMs: Long = 0L,
+    val prepTotalMs: Long = 0L,
+) {
+    fun json(): JsonObject = buildJsonObject {
+        put("prep_settle_pause_ms", prepSettlePauseMs.coerceAtLeast(0L))
+        put("prep_capture_ms", prepCaptureMs.coerceAtLeast(0L))
+        put("prep_click_action_ms", prepClickActionMs.coerceAtLeast(0L))
+        put("prep_total_ms", prepTotalMs.coerceAtLeast(0L))
+    }
+}
+
+/**
+ * Content-free monotonic timing breakdown for six-key sequence execution.
+ * Numeric durations only; never stores screen text, coordinates, or proof IDs.
+ */
+internal data class DebugQaSequenceTimings(
+    val observeTotalMs: Long = 0L,
+    val dispatchAndPostTotalMs: Long = 0L,
+    val finalReadCommitMs: Long = 0L,
+    val checkpointIoMs: Long = 0L,
+) {
+    fun json(): JsonObject = buildJsonObject {
+        put("observe_total_ms", observeTotalMs.coerceAtLeast(0L))
+        put("dispatch_and_post_total_ms", dispatchAndPostTotalMs.coerceAtLeast(0L))
+        put("final_read_commit_ms", finalReadCommitMs.coerceAtLeast(0L))
+        put("checkpoint_io_ms", checkpointIoMs.coerceAtLeast(0L))
+    }
+}
+
+/**
  * Actual monotonic per-stage elapsed durations recorded for diagnostics alongside
  * fixed [DebugQaTimeoutBudgets] limits. Never extends any timeout or adds a batch deadline.
  */
@@ -149,6 +185,9 @@ internal data class DebugQaStageTimings(
     val recoveryElapsedMs: Long? = null,
     val totalRunElapsedMs: Long? = null,
     val batchElapsedMs: Long? = null,
+    val actualRecoveryElapsedMs: Long? = null,
+    val recoveryClaimOffsetMs: Long? = null,
+    val layoutSwitchElapsedMs: Long? = null,
 ) {
     fun json(): JsonObject = buildJsonObject {
         projectionLeaseElapsedMs?.let { put("projection_lease_elapsed_ms", it.coerceAtLeast(0L)) }
@@ -156,8 +195,209 @@ internal data class DebugQaStageTimings(
         chromePrepareElapsedMs?.let { put("chrome_prepare_elapsed_ms", it.coerceAtLeast(0L)) }
         sixKeySequenceElapsedMs?.let { put("six_key_sequence_elapsed_ms", it.coerceAtLeast(0L)) }
         recoveryElapsedMs?.let { put("recovery_elapsed_ms", it.coerceAtLeast(0L)) }
+        actualRecoveryElapsedMs?.let { put("actual_recovery_elapsed_ms", it.coerceAtLeast(0L)) }
+        recoveryClaimOffsetMs?.let { put("recovery_claim_offset_ms", it.coerceAtLeast(0L)) }
+        layoutSwitchElapsedMs?.let { put("layout_switch_elapsed_ms", it.coerceAtLeast(0L)) }
         totalRunElapsedMs?.let { put("total_run_elapsed_ms", it.coerceAtLeast(0L)) }
         batchElapsedMs?.let { put("batch_elapsed_ms", it.coerceAtLeast(0L)) }
+    }
+}
+
+/**
+ * Strict allowlist & numeric redaction policy for Debug QA `live-state.json`.
+ * Never admits URLs, screen/editor text, node bounds, or arbitrary untrusted strings.
+ */
+internal object DebugQaLiveStatePolicy {
+    private val KEY_STAGE_REGEX = Regex("key_[1-6]_(preflight|dispatch|confirmed)")
+
+    private val ALLOWED_STATES = setOf(
+        "SESSION_ACTIVE",
+        "STEP_FAILED_CONTINUING",
+        "PERMISSION_REVOKED",
+        "DIAGNOSTICS_COMPLETE",
+        "SESSION_STOPPED",
+    )
+
+    private val ALLOWED_STAGES = setOf(
+        "android_observation_approval",
+        "await_chrome",
+        "chrome_editor_focus_dispatch",
+        "chrome_foreground_read_only_retry",
+        "chrome_launch",
+        "chrome_menu_dispatch",
+        "chrome_new_tab_dispatch",
+        "chrome_omnibox_back_1_dispatch",
+        "chrome_omnibox_back_2_dispatch",
+        "chrome_toolbar_read_only_retry",
+        "chrome_tree",
+        "chrome_window",
+        "editor_preflight",
+        "foreground_service_start",
+        "keyboard_candidates",
+        "layout_readiness_recovery",
+        "layout_readiness_switch_dispatch",
+        "local_confirmation",
+        "new_blank_tab_preflight",
+        "post_failure_complete",
+        "post_failure_read_only",
+        "preflight",
+        "projection_control",
+        "samsung_ime",
+        "six_key_final",
+        "starting",
+        "structure_diagnostic",
+        "structure_diagnostic_saved",
+    )
+
+    private val ALLOWED_ERROR_CODES = setOf(
+        "none",
+        "unavailable",
+        "accessibility_permission_missing",
+        "active_root_missing",
+        "android_observation_approval_required",
+        "another_control_session_active",
+        "authority_changed_during_preflight",
+        "autonomous_keyboard_certification_unverified",
+        "blank_chrome_deadline",
+        "certified_observation_unavailable",
+        "chrome_editor_context_changed_after_focus",
+        "chrome_editor_focus_unconfirmed",
+        "chrome_menu_unconfirmed",
+        "chrome_new_tab_unconfirmed",
+        "chrome_omnibox_back_context_changed",
+        "chrome_omnibox_back_unconfirmed",
+        "chrome_popup_configuration_changed",
+        "chrome_preparation_refused",
+        "chrome_toolbar_context_changed",
+        "control_authority_revoked",
+        "control_session_changed_observe_again",
+        "debug_connection_not_enabled",
+        "debug_qa_setup_required",
+        "device_locked",
+        "display_isolated_screenshot_throttled",
+        "display_isolated_screenshot_timeout",
+        "display_surface_unverified",
+        "display_window_changed_during_capture",
+        "display_window_changed_since_observation",
+        "editor_checkpoint_changed",
+        "editor_identity_changed",
+        "editor_value_or_caret_changed",
+        "explicit_session_start_refused",
+        "failed_capture_generation_missing",
+        "final_editor_identity_unverified",
+        "foreground_application_required",
+        "fresh_chrome_tab_address_editor_unverified",
+        "generic_control_disabled",
+        "guarded_qa_failed",
+        "keyboard_changed_or_unauthorized",
+        "keyboard_observation_refused",
+        "keyboard_sequence_new_image_unavailable",
+        "keyboard_sequence_recovery_budget_exhausted",
+        "keyboard_sequence_window_recheck_consent_changed",
+        "korean_layout_changed_before_sequence",
+        "korean_layout_changed_before_switch",
+        "korean_layout_post_switch_unverified",
+        "korean_layout_switch_certification_unverified",
+        "korean_layout_switch_observation_unverified",
+        "korean_layout_switch_unavailable",
+        "korean_layout_switch_unconfirmed",
+        "korean_layout_switch_unsupported_page",
+        "korean_layout_unverified",
+        "layout_changed_unexpectedly_before_switch",
+        "new_blank_chrome_tab_unverified",
+        "new_tab_chrome_context_changed",
+        "new_tab_incomplete_frame",
+        "new_tab_native_security_refusal",
+        "observation_id_missing",
+        "pre_dispatch_checkpoint_write_failed",
+        "preflight_chrome_not_foreground",
+        "preflight_editor_missing",
+        "preflight_editor_not_editable",
+        "preflight_editor_not_empty",
+        "preflight_editor_not_focused",
+        "preflight_editor_owner_mismatch",
+        "preflight_frame_truncated",
+        "preflight_frame_unavailable",
+        "preflight_keyboard_interact_denied",
+        "preflight_keyboard_missing",
+        "preflight_keyboard_read_denied",
+        "preflight_navigation_only",
+        "preflight_password_editor",
+        "preflight_samsung_ime_missing",
+        "preflight_selection_not_origin",
+        "recovery_episode_elapsed_budget",
+        "run_cancelled",
+        "screen_changed",
+        "screen_share_revoked",
+        "secure_window",
+        "secure_window_changed",
+        "session_changed_during_preflight",
+        "six_key_final_read_unconfirmed",
+        "six_key_sequence_deadline_exceeded",
+        "structure_observation_refused",
+        "structure_retry_target_changed",
+        "target_package_changed",
+        "ui_busy",
+        "unique_blank_chrome_omnibox_unavailable",
+        "unique_chrome_menu_unavailable",
+        "unique_physical_key_not_proven",
+        "verified_new_tab_menu_unavailable",
+        "visual_key_sequence_unconfirmed",
+        "visual_post_keyboard_context_changed",
+        "visual_post_screen_changed",
+        "visual_source_refused",
+    )
+
+    fun safeState(value: String?): String =
+        value?.takeIf { it in ALLOWED_STATES } ?: "SESSION_STOPPED"
+
+    fun safeStage(value: String?): String = when {
+        value == null -> "unavailable"
+        value in ALLOWED_STAGES || value.matches(KEY_STAGE_REGEX) -> value
+        else -> "unavailable"
+    }
+
+    fun safeErrorCode(value: String?): String = when {
+        value == null -> "none"
+        value in ALLOWED_ERROR_CODES -> value
+        else -> "unavailable"
+    }
+
+    fun build(
+        runId: String,
+        state: String,
+        stage: String,
+        errorCount: Int,
+        errorCode: String?,
+        updatedAtEpochMs: Long,
+        repetitionIndex: Int = 1,
+        repetitionsRequested: Int = 1,
+        completedKeys: Int = 0,
+        layoutSwitchAttempts: Int = 0,
+        layoutSwitchConfirmed: Boolean = false,
+        layoutSwitchElapsedMs: Long = 0L,
+        recoveryAttempts: Int = 0,
+        actualRecoveryElapsedMs: Long = 0L,
+        prepTotalMs: Long = 0L,
+        sequenceElapsedMs: Long = 0L,
+    ): JsonObject = buildJsonObject {
+        put("schema_version", 1)
+        put("run_id", DebugQaLifecyclePolicy.safeUuidOrFresh(runId) { "unavailable" })
+        put("state", safeState(state))
+        put("stage", safeStage(stage))
+        put("error_count", errorCount.coerceAtLeast(0))
+        put("error_code", safeErrorCode(errorCode))
+        put("repetition_index", repetitionIndex.coerceAtLeast(0))
+        put("repetitions_requested", repetitionsRequested.coerceAtLeast(0))
+        put("completed_keys", completedKeys.coerceIn(0, 6))
+        put("layout_switch_attempts", layoutSwitchAttempts.coerceAtLeast(0))
+        put("layout_switch_confirmed", layoutSwitchConfirmed)
+        put("layout_switch_elapsed_ms", layoutSwitchElapsedMs.coerceAtLeast(0L))
+        put("recovery_attempts", recoveryAttempts.coerceAtLeast(0))
+        put("actual_recovery_elapsed_ms", actualRecoveryElapsedMs.coerceAtLeast(0L))
+        put("prep_total_ms", prepTotalMs.coerceAtLeast(0L))
+        put("sequence_elapsed_ms", sequenceElapsedMs.coerceAtLeast(0L))
+        put("updated_at_epoch_ms", updatedAtEpochMs)
     }
 }
 

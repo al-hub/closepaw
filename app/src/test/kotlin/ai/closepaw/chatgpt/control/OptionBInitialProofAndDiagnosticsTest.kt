@@ -1,0 +1,1310 @@
+package ai.closepaw.chatgpt.control
+
+import ai.closepaw.model.ScreenImage
+import ai.closepaw.model.ScreenImageSource
+import ai.closepaw.security.ImageRevocationAuthority
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * R4 adversarial & regression tests for Option B:
+ * - P1-A: Dedicated no-touch initial_proof_renewal ledger (N=12, 1 per checkpoint, no refund,
+ *   survives invalidate/reconnect, 60s/10s boundaries, single-field tampering, UNKNOWN lock).
+ * - P1-5: Observe keyboard JSON `cursor_proof_failure` strict 5-enum projection only when unverified.
+ */
+class OptionBInitialProofAndDiagnosticsTest {
+
+    private class Harness(
+        val ledger: InitialProofRenewalLedger = InitialProofRenewalLedger(),
+        val active: ControlSession = ControlSession().apply { start() },
+        var nowMs: Long = 1_000_000L,
+    ) : ControlPort {
+        val control = GenericControl(this, { allowed }, now = { nowMs }, initialProofRenewalLedger = ledger)
+        init {
+            ImageRevocationAuthority.grantConsent()
+        }
+        var allowed = true
+        var appPackage = "com.android.chrome"
+        var imePackage = "com.samsung.android.honeyboard"
+        var windowId = 10
+        var imeWindowId = 20
+        var windowContext = "verified-window"
+        var touchContext = "verified-touch"
+        var configurationRevision = 1L
+        var rotation = 0
+        var imeBounds = "0 0 1200 150"
+        var imageWidth = 1200
+        var imageHeight = 150
+        var pixelHash = "kb-pixels-stable"
+        var displayGeneration = 1L
+        var state = "ko"
+        var keyOffset = 0
+        var nextVisualFails: String? = null
+        var onNextCapture: (() -> Unit)? = null
+        var onVisualKeyboard: (() -> Unit)? = null
+        var onBeforePerform: (() -> Unit)? = null
+        var forceRuntimeDisplayRefusalCount = 0
+        var forceUnknownOnPerform = false
+        var forceSourceFailureOnInitial = false
+        var cursorProofFailure: CursorProofFailure? = null
+        var unverifiedSelection = false
+        var boundEmptyCursorGeneration: Long? = null
+        var editor = ControlNode(
+            id = 1, text = "", resourceId = "com.android.chrome:id/url_bar",
+            className = "android.widget.EditText", editable = true, focused = true, focusable = true,
+            enabled = true, empty = true, selectionStart = 0, selectionEnd = 0,
+            sourceWindowId = 10, sourcePackage = "com.android.chrome", nativeEditorId = "editor-1",
+        )
+        var extraNodes: List<ControlNode> = emptyList()
+        val touched = mutableListOf<String>()
+        val touchedProofIds = mutableListOf<String>()
+        var visualCaptures = 0
+
+        private val koKeys = HangulKeyComposer.labels("오늘 회의는 가 나 바 ").distinct() + "Space"
+        private val enKeys = (('a'..'z').map(Char::toString) + "Space")
+        private val rows = mapOf("ko" to koKeys.distinct(), "en" to enKeys)
+
+        private fun ime() = ControlKeyboard(imeWindowId, imePackage, "$imePackage/.service.HoneyBoardService", true, true)
+        private fun switchNode() = ControlNode(
+            id = 91, text = "한/영", description = "한/영", keyboardKey = "한/영",
+            clickable = true, enabled = true, bounds = "900 85 960 115",
+            sourceWindowId = imeWindowId, sourcePackage = imePackage, visualKeyCandidate = true,
+        )
+        private fun keyNode(label: String): ControlNode {
+            val idx = rows.getValue(state).indexOf(label)
+            require(idx >= 0) { "Missing label $label in state $state" }
+            val x = idx * 40 + 5 + keyOffset
+            return ControlNode(
+                id = 10 + idx, text = label, description = label, keyboardKey = label,
+                clickable = true, enabled = true, textEntryKey = true,
+                bounds = "$x 45 ${x + 35} 75",
+                sourceWindowId = imeWindowId, sourcePackage = imePackage,
+                visualKeyCandidate = true, visualKeyChildCount = 0,
+            )
+        }
+
+        private fun currentEditorNode(): ControlNode = editor.copy(
+            sourceWindowId = windowId,
+            sourcePackage = appPackage,
+            empty = editor.text.isEmpty(),
+            selectionStart = if (unverifiedSelection) -1 else editor.selectionStart,
+            selectionEnd = if (unverifiedSelection) -1 else editor.selectionEnd,
+            keyboardCursorGeneration = boundEmptyCursorGeneration,
+        )
+
+        override val validatesAtNativeBoundary: Boolean = true
+        override fun session(): ControlSession = active
+        override suspend fun apps(filter: String): JsonArray = JsonArray(emptyList())
+        override fun visualFailure(): String = nextVisualFails ?: "visual_observation_unavailable"
+
+        override suspend fun capture(): ControlFrame {
+            onNextCapture?.let { fn ->
+                onNextCapture = null
+                fn()
+            }
+            val ed = currentEditorNode()
+            val keys = rows.getValue(state).map(::keyNode)
+            return ControlFrame(
+                packageName = appPackage,
+                windowId = windowId,
+                foregroundWindowId = windowId,
+                fingerprint = "${ed.text}|$state|${ed.nativeEditorId}|${ed.selectionStart}|${ed.selectionEnd}|$windowId",
+                nodes = listOf(ed, switchNode()) + extraNodes + keys,
+                touchContext = touchContext,
+                windowContext = windowContext,
+                configurationRevision = configurationRevision,
+                keyboard = ime(),
+                inputTargetId = ed.id,
+                inputTarget = ed,
+                cursorProofFailure = cursorProofFailure,
+            )
+        }
+
+        override suspend fun visualKeyboard(frame: ControlFrame): VisualTargetProof? {
+            visualCaptures++
+            onVisualKeyboard?.invoke()
+            if (nextVisualFails != null) return null
+            val gen = displayGeneration
+            val forceChange = forceSourceFailureOnInitial.also { forceSourceFailureOnInitial = false }
+            val gate = VisualSourceGate(
+                consentValid = { true },
+                displayValid = { !forceChange },
+                sourceValid = { true },
+                sessionValid = { active.state == ControlSession.State.ACTIVE },
+            )
+            return VisualTargetProof(
+                image = ScreenImage(imageWidth, imageHeight, "image/jpeg", byteArrayOf(1), ScreenImageSource.MEDIA_PROJECTION),
+                pixelHash = pixelHash,
+                window = TapBounds(0, 0, imageWidth, imageHeight),
+                context = frame.fingerprint,
+                at = nowMs,
+                scope = "keyboard",
+                sourceWindowId = imeWindowId,
+                sourceImeWindowId = imeWindowId,
+                sourceDisplayId = 0,
+                displayGeneration = gen,
+                rotation = rotation,
+                imeBounds = imeBounds,
+                disclosedRegions = listOf(TapBounds(0, 0, imageWidth, imageHeight)),
+                sourceDisclosureGate = gate,
+                sourceDisclosureAllowed = gate::allowed,
+            )
+        }
+
+        override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
+            onBeforePerform?.invoke()
+            if (forceRuntimeDisplayRefusalCount > 0) {
+                forceRuntimeDisplayRefusalCount--
+                displayGeneration++
+                return ControlEffect(attempted = false, acknowledged = false, reason = "display_window_changed_during_capture")
+            }
+            val label = node?.keyboardKey ?: return ControlEffect(false, false, "target_missing")
+            if (forceUnknownOnPerform) {
+                touched += label
+                frame.visual?.id?.let { touchedProofIds += it }
+                return ControlEffect(attempted = true, acknowledged = false, reason = "post_observation_unavailable")
+            }
+            touched += label
+            frame.visual?.id?.let { touchedProofIds += it }
+            if (label == "한/영") {
+                state = if (state == "ko") "en" else "ko"
+                pixelHash = "kb-pixels-$state"
+                return ControlEffect(attempted = true, acknowledged = true, reason = "ok")
+            }
+            val nextText = if (label == "Space") editor.text + " " else HangulKeyComposer.append(editor.text, label)
+            editor = editor.copy(text = nextText, selectionStart = nextText.length, selectionEnd = nextText.length)
+            return ControlEffect(attempted = true, acknowledged = true, reason = "ok")
+        }
+
+        override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+
+        suspend fun observeSequence(text: String, targetControl: GenericControl = control): Triple<String, String, JsonArray> {
+            val labels = HangulKeyComposer.labels(text)
+            val obs = targetControl.observe(includeImage = true, imageScope = "keyboard", keyboardSequenceLabels = labels.distinct())
+            assertTrue(obs.summary, obs.success)
+            val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+            val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val nodes = obs.data["nodes"]!!.jsonArray.map { it.jsonObject }
+            val steps = buildJsonArray {
+                for (label in labels) {
+                    val match = nodes.single { it["keyboard_key"]?.jsonPrimitive?.content == label }
+                    val b = KeyboardImageFallbackPolicy.bounds(match["bounds"]!!.jsonPrimitive.content)!!
+                    add(buildJsonObject {
+                        put("label", label)
+                        put("node_id", match["node_id"]!!.jsonPrimitive.int)
+                        put("image_rect", JsonArray(listOf(b.left, b.top, b.right, b.bottom).map(::JsonPrimitive)))
+                    })
+                }
+            }
+            return Triple(obsId, visId, steps)
+        }
+
+        suspend fun runSequence(
+            text: String,
+            prefix: String? = null,
+            obsId: String,
+            visId: String,
+            steps: JsonArray,
+            targetControl: GenericControl = control,
+        ) = targetControl.visualKeySequence(buildJsonObject {
+            put("session_id", active.id)
+            put("observation_id", obsId)
+            put("visual_id", visId)
+            put("visual_target_confirmed", true)
+            put("text", text)
+            prefix?.let { put("expected_prefix", it) }
+            put("reuse_key_map", true)
+            put("steps", steps)
+        })
+    }
+
+    // === P1-A Test ①: Expired 오늘 -> 회의 -> 는  -> 한/영 -> zoom (4/12 initial, 0/3 runtime, 0 old proof) ===
+    @Test fun p1a_1_expiredMultiChunkSequenceAndLayoutSwitchUsesSeparateBudgetWithoutRuntimeCharge() = runBlocking {
+        val h = Harness()
+        val oldProofIds = mutableSetOf<String>()
+
+        suspend fun runExpiredSegment(segment: String, prefix: String?, expectedUsed: Int) {
+            val (obsId, visId, steps) = h.observeSequence(segment)
+            oldProofIds += visId
+            h.nowMs += 15_000L // expire 10s TTL while within 60s review window
+            val res = h.runSequence(segment, prefix, obsId, visId, steps)
+            assertTrue("segment=$segment failed: ${res.summary}", res.success)
+            assertEquals(JsonPrimitive(1), res.data["initial_proof_renewals"])
+            assertEquals(JsonPrimitive(expectedUsed), res.data["initial_proof_renewal_budget_used"])
+            assertEquals(JsonPrimitive(12), res.data["initial_proof_renewal_budget_max"])
+            assertEquals(JsonPrimitive(0), res.data["recovery_budget_total"])
+            assertEquals(JsonPrimitive(0), res.data["pre_touch_retries"])
+        }
+
+        runExpiredSegment("오늘 ", null, 1)
+        runExpiredSegment("회의", "오늘 ", 2)
+        runExpiredSegment("는 ", "오늘 회의", 3)
+
+        // Layout switch 한/영 with expired proof via layoutVisualKeyAction
+        val swObs = h.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "한/영")
+        assertTrue(swObs.success)
+        val swObsId = swObs.data["observation_id"]!!.jsonPrimitive.content
+        val swVisId = swObs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+        oldProofIds += swVisId
+        val swNode = swObs.data["nodes"]!!.jsonArray.single().jsonObject
+        val swBounds = KeyboardImageFallbackPolicy.bounds(swNode["bounds"]!!.jsonPrimitive.content)!!
+        h.nowMs += 15_000L
+        val swRes = h.control.action(buildJsonObject {
+            put("action", "visual_key")
+            put("session_id", h.active.id)
+            put("observation_id", swObsId)
+            put("visual_id", swVisId)
+            put("visual_target_confirmed", true)
+            put("node_id", swNode["node_id"]!!.jsonPrimitive.int)
+            put("image_rect", JsonArray(listOf(swBounds.left, swBounds.top, swBounds.right, swBounds.bottom).map(::JsonPrimitive)))
+        })
+        assertTrue(swRes.summary, swRes.success)
+        assertEquals("en", h.state)
+
+        // 4th sequence segment ("zoom") on English layout with expired proof
+        runExpiredSegment("zoom", "오늘 회의는 ", 4)
+
+        assertEquals("오늘 회의는 zoom", h.editor.text)
+        // Zero OS dispatches used any expired old proof ID!
+        assertTrue(h.touchedProofIds.none { it in oldProofIds })
+    }
+
+    // === P1-A Test ②: Same checkpoint failed once -> re-observe / invalidate / reconnect / concurrent blocked (checkpoint_cap, 0 dispatch) ===
+    @Test fun p1a_2_sameCheckpointFailedOnceBlocksReobserveInvalidateReconnectAndConcurrentClaims() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val session = ControlSession().apply { start() }
+        val h = Harness(ledger = sharedLedger, active = session)
+
+        // 1st attempt at checkpoint(0, "") expires and fails during renewal capture -> claim consumed, NOT refunded
+        val (obs1, vis1, steps1) = h.observeSequence("가 ")
+        h.nowMs += 12_000L
+        h.nextVisualFails = "display_isolated_screenshot_timeout"
+        val fail1 = h.runSequence("가 ", null, obs1, vis1, steps1)
+        assertFalse(fail1.success)
+        assertEquals("keyboard_sequence_new_image_unavailable", fail1.summary)
+        assertEquals(JsonPrimitive(1), fail1.data["initial_proof_renewal_budget_used"])
+        assertEquals(JsonPrimitive(0), fail1.data["recovery_budget_total"])
+        assertTrue(h.touched.isEmpty())
+
+        // Re-observe + invalidate on same control -> MUST hit checkpoint_cap with 0 recapture and 0 dispatch
+        h.nextVisualFails = null
+        h.control.invalidate()
+        val (obs2, vis2, steps2) = h.observeSequence("가 ")
+        val capturesBefore2 = h.visualCaptures
+        h.nowMs += 12_000L
+        val blocked2 = h.runSequence("가 ", null, obs2, vis2, steps2)
+        assertFalse(blocked2.success)
+        assertEquals("initial_proof_renewal_budget_exhausted", blocked2.summary)
+        assertEquals("checkpoint_cap", blocked2.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capturesBefore2, h.visualCaptures) // 0 recapture
+        assertTrue(h.touched.isEmpty())
+
+        // Same-process reconnect (brand-new GenericControl instance sharing process ledger) -> STILL blocked!
+        val reconnectedControl = GenericControl(h, { h.allowed }, now = { h.nowMs }, initialProofRenewalLedger = sharedLedger)
+        val (obs3, vis3, steps3) = h.observeSequence("가 ", targetControl = reconnectedControl)
+        val capturesBefore3 = h.visualCaptures
+        h.nowMs += 12_000L
+        val blocked3 = h.runSequence("가 ", null, obs3, vis3, steps3, targetControl = reconnectedControl)
+        assertFalse(blocked3.success)
+        assertEquals("initial_proof_renewal_budget_exhausted", blocked3.summary)
+        assertEquals("checkpoint_cap", blocked3.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capturesBefore3, h.visualCaptures)
+        assertTrue(h.touched.isEmpty())
+
+        // Concurrent ledger claims on a fresh checkpoint -> AT MOST 1 admitted!
+        val concurrentLedger = InitialProofRenewalLedger()
+        val goalKey = InitialProofRenewalLedger.resolveGoalEditorKey(h.capture())!!
+        val results = (1..8).map {
+            async(kotlinx.coroutines.Dispatchers.Default) {
+                concurrentLedger.claim(goalKey, h.editor)
+            }
+        }.awaitAll()
+        assertEquals(1, results.count { it.allowed })
+        assertEquals(7, results.count { !it.allowed && it.denialReason == InitialProofRenewalDenialReason.CHECKPOINT_CAP })
+    }
+
+    // === P1-① (R4+Copilot): New session ID + new epoch + new consent + 65-goal saturation NEVER bypass or evict ===
+    @Test fun p1a_9_newSessionEpochConsentAnd65GoalSaturationCannotBypassOrEvictExistingCapsOrUnknownLock() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+
+        // 1) Editor A fails checkpoint renewal once under Session 1 / Consent 1
+        val session1 = ControlSession().apply { start() }
+        val h1 = Harness(ledger = sharedLedger, active = session1)
+        val (obs1, vis1, steps1) = h1.observeSequence("가 ")
+        h1.nowMs += 12_000L
+        h1.nextVisualFails = "display_isolated_screenshot_timeout"
+        assertFalse(h1.runSequence("가 ", null, obs1, vis1, steps1).success)
+        assertEquals(1, sharedLedger.usedFor(InitialProofRenewalLedger.resolveGoalEditorKey(h1.capture())!!))
+
+        // 2) Brand-new Session 2 (new ID + paused/resumed new epoch) + brand-new consent epoch on SAME Editor A
+        val session2 = ControlSession().apply { start(); pause(); check(beginResume()); finishResume(epoch, true) }
+        ImageRevocationAuthority.grantConsent()
+        val h2 = Harness(ledger = sharedLedger, active = session2)
+        val (obs2, vis2, steps2) = h2.observeSequence("가 ")
+        val capturesBefore2 = h2.visualCaptures
+        h2.nowMs += 12_000L
+        val blockedNewSession = h2.runSequence("가 ", null, obs2, vis2, steps2)
+        assertFalse(blockedNewSession.success)
+        assertEquals("initial_proof_renewal_budget_exhausted", blockedNewSession.summary)
+        assertEquals("checkpoint_cap", blockedNewSession.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capturesBefore2, h2.visualCaptures)
+        assertTrue(h2.touched.isEmpty())
+
+        // 3) Saturate ledger with 64 distinct tracked goals (including Editor A and an UNKNOWN-locked Editor B)
+        val editorAKey = InitialProofRenewalLedger.resolveGoalEditorKey(h1.capture())!!
+        val editorBKey = editorAKey.copy(stableEditor = "native:editor-unknown-b")
+        sharedLedger.markUnknown(editorBKey)
+        val editorCKey = editorAKey.copy(stableEditor = "native:editor-goalcap-c")
+        for (i in 1..12) {
+            val ed = h1.editor.copy(text = "a".repeat(i), selectionStart = i, selectionEnd = i)
+            assertTrue(sharedLedger.claim(editorCKey, ed).allowed)
+        }
+        // Fill remaining slots up to MAX_TRACKED_GOALS (64)
+        for (idx in 4..InitialProofRenewalLedger.MAX_TRACKED_GOALS) {
+            val k = editorAKey.copy(stableEditor = "native:filler-$idx")
+            assertTrue("slot $idx", sharedLedger.claim(k, h1.editor).allowed)
+        }
+        assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, sharedLedger.trackedGoalCount())
+
+        // 65th brand-new goal MUST fail closed (ledger_capacity_exhausted) and NEVER evict A, B, or C!
+        val goal65 = editorAKey.copy(stableEditor = "native:goal-65")
+        val claim65 = sharedLedger.claim(goal65, h1.editor)
+        assertFalse(claim65.allowed)
+        assertEquals(InitialProofRenewalDenialReason.LEDGER_CAPACITY_EXHAUSTED, claim65.denialReason)
+        assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, sharedLedger.trackedGoalCount())
+
+        // 65th brand-new goal with a FRESH proof (0 renewals!) MUST ALSO fail closed before OS submission!
+        val h65 = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "goal-65-fresh")
+        }
+        val (obs65, vis65, steps65) = h65.observeSequence("가 ")
+        val blockedFresh65 = h65.runSequence("가 ", null, obs65, vis65, steps65)
+        assertFalse(blockedFresh65.success)
+        assertEquals("initial_proof_renewal_budget_exhausted", blockedFresh65.summary)
+        assertEquals("ledger_capacity_exhausted", blockedFresh65.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(false, blockedFresh65.data["action_attempted"]?.jsonPrimitive?.boolean)
+        assertTrue(h65.touched.isEmpty())
+        assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, sharedLedger.trackedGoalCount())
+
+        // Verify A (checkpoint_cap), B (unknownLocked), and C (goal_cap=12) are ALL still enforced!
+        val checkA = sharedLedger.claim(editorAKey, h1.editor)
+        assertFalse(checkA.allowed)
+        assertEquals(InitialProofRenewalDenialReason.CHECKPOINT_CAP, checkA.denialReason)
+
+        assertTrue(sharedLedger.isUnknownLocked(editorBKey))
+        val checkB = sharedLedger.claim(editorBKey, h1.editor)
+        assertFalse(checkB.allowed)
+        assertEquals(InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED, checkB.denialReason)
+
+        val checkC = sharedLedger.claim(editorCKey, h1.editor.copy(text = "z".repeat(13), selectionStart = 13, selectionEnd = 13))
+        assertFalse(checkC.allowed)
+        assertEquals(InitialProofRenewalDenialReason.GOAL_CAP, checkC.denialReason)
+        assertEquals(12, checkC.used)
+
+        // Marking an unreserved 65th goal UNKNOWN must NOT grow the map past 64 and must fail-closed via overflow lock!
+        sharedLedger.markUnknown(goal65)
+        assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, sharedLedger.trackedGoalCount())
+        assertTrue(sharedLedger.isUnknownLocked(goal65))
+        assertTrue(sharedLedger.isUnknownLocked(editorAKey))
+        assertFalse(sharedLedger.reserveOrReject(editorAKey))
+    }
+
+    // === P1-② (R4): Anonymous editor (nativeEditorId=null, resourceId="") UNKNOWN & Throwable lock across new observe/session ===
+    @Test fun p1a_12_anonymousEditorUnknownAndThrowableLockAcrossNewObserveAndNewSession() = runBlocking {
+        // Case A: UNKNOWN outcome on anonymous editor -> follow-up with new observe + new session blocked (0 renewal, 0 dispatch)
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h1 = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = h1.observeSequence("가 ")
+            val unknownRes = h1.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, h1.touched.size)
+
+            val h2 = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (obs2, vis2, steps2) = h2.observeSequence("가 ")
+            val capturesBefore2 = h2.visualCaptures
+            val blockedFresh = h2.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals("unknown_outcome_locked", blockedFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(0), blockedFresh.data["initial_proof_renewals"])
+            assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(capturesBefore2, h2.visualCaptures)
+            assertTrue(h2.touched.isEmpty())
+
+            // Expired follow-up on new session ALSO blocked with 0 recapture and 0 dispatch
+            val (obs3, vis3, steps3) = h2.observeSequence("가 ")
+            val capturesBefore3 = h2.visualCaptures
+            h2.nowMs += 12_000L
+            val blockedExpired = h2.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+            assertEquals(JsonPrimitive(0), blockedExpired.data["initial_proof_renewals"])
+            assertEquals(capturesBefore3, h2.visualCaptures)
+            assertTrue(h2.touched.isEmpty())
+        }
+
+        // Case B: In-flight perform() CancellationException & IllegalStateException on anonymous editor -> locked across new session
+        for (throwable in listOf(
+            kotlinx.coroutines.CancellationException("anon_cancelled_mid_key"),
+            IllegalStateException("anon_binder_crash_mid_key"),
+        )) {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h1 = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+                onBeforePerform = { throw throwable }
+            }
+            val (obs1, vis1, steps1) = h1.observeSequence("가 ")
+            var caught: Throwable? = null
+            try {
+                h1.runSequence("가 ", null, obs1, vis1, steps1)
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue("expected throwable to propagate", caught != null)
+
+            val h2 = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (obs2, vis2, steps2) = h2.observeSequence("가 ")
+            val capturesBefore = h2.visualCaptures
+            val blocked = h2.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blocked.success)
+            assertEquals("keyboard_goal_unknown_locked", blocked.summary)
+            assertEquals(JsonPrimitive(0), blocked.data["initial_proof_renewals"])
+            assertEquals(capturesBefore, h2.visualCaptures)
+            assertTrue(h2.touched.isEmpty())
+        }
+
+        // Case C: Anonymous UNKNOWN set stays strictly <= 64 and fails closed on 65th overflow
+        run {
+            val ledger = InitialProofRenewalLedger()
+            for (i in 1..InitialProofRenewalLedger.MAX_TRACKED_GOALS) {
+                ledger.markAnonymousUnknown(
+                    InitialProofRenewalLedger.AnonymousEditorScope("app.$i", "app.$i", "android.widget.EditText"),
+                )
+            }
+            assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, ledger.trackedAnonymousUnknownCount())
+            val overflowScope = InitialProofRenewalLedger.AnonymousEditorScope("app.65", "app.65", "android.widget.EditText")
+            ledger.markAnonymousUnknown(overflowScope)
+            assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, ledger.trackedAnonymousUnknownCount())
+            assertTrue(ledger.isAnonymousUnknownLocked(overflowScope))
+            assertTrue(
+                ledger.isAnonymousUnknownLocked(
+                    InitialProofRenewalLedger.AnonymousEditorScope("app.brand.new", "app.brand.new", "android.widget.EditText"),
+                ),
+            )
+        }
+    }
+
+    // === R4 P1 #1: Bidirectional anonymous <-> stable UNKNOWN lock without over-blocking distinct stable sibling ===
+    @Test fun p1a_13_bidirectionalAnonymousAndStableUnknownTransitionBlocksBypassWithoutOverblockingSibling() = runBlocking {
+        // Part A: Anonymous editor goes UNKNOWN -> next observation gains stable nativeEditorId/resourceId ->
+        // MUST be blocked for BOTH fresh proof and expired proof (0 renewal, 0 OS dispatch)!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hAnon = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = hAnon.observeSequence("가 ")
+            val unknownRes = hAnon.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, hAnon.touched.size)
+
+            // Same editor now appears with a stable nativeEditorId + resourceId and empty editor + fresh proof
+            val hStableFresh = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "gained-native-id", resourceId = "com.android.chrome:id/url_bar")
+            }
+            val (obs2, vis2, steps2) = hStableFresh.observeSequence("가 ")
+            val capturesBefore2 = hStableFresh.visualCaptures
+            val blockedFresh = hStableFresh.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals("unknown_outcome_locked", blockedFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(0), blockedFresh.data["initial_proof_renewals"])
+            assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(capturesBefore2, hStableFresh.visualCaptures)
+            assertTrue(hStableFresh.touched.isEmpty())
+
+            // Same newly-stable editor with expired proof -> ALSO blocked with 0 renewal, 0 recapture, 0 OS dispatch
+            val (obs3, vis3, steps3) = hStableFresh.observeSequence("가 ")
+            val capturesBefore3 = hStableFresh.visualCaptures
+            hStableFresh.nowMs += 12_000L
+            val blockedExpired = hStableFresh.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+            assertEquals("unknown_outcome_locked", blockedExpired.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(0), blockedExpired.data["initial_proof_renewals"])
+            assertEquals(capturesBefore3, hStableFresh.visualCaptures)
+            assertTrue(hStableFresh.touched.isEmpty())
+        }
+
+        // Part B: Stable editor A goes UNKNOWN -> loses stable ID (becomes anonymous) -> blocked (0 dispatch),
+        // while a distinct sibling editor B with a different stable ID in the same EditText class still succeeds!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hStableA = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "stable-editor-a", resourceId = "com.android.chrome:id/editor_a")
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = hStableA.observeSequence("가 ")
+            val unknownRes = hStableA.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, hStableA.touched.size)
+
+            // Same editor loses its stable ID (now anonymous: nativeEditorId=null, resourceId="") -> MUST be blocked!
+            val hDemotedAnon = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (obs2, vis2, steps2) = hDemotedAnon.observeSequence("가 ")
+            val blockedAnon = hDemotedAnon.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedAnon.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedAnon.summary)
+            assertEquals("unknown_outcome_locked", blockedAnon.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(false, blockedAnon.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hDemotedAnon.touched.isEmpty())
+
+            // Distinct sibling stable editor B (same appPackage, sourcePackage, EditText className) -> NOT over-blocked!
+            val hSiblingB = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "stable-editor-b", resourceId = "com.android.chrome:id/editor_b")
+            }
+            val (obsB, visB, stepsB) = hSiblingB.observeSequence("가 ")
+            val okSiblingB = hSiblingB.runSequence("가 ", null, obsB, visB, stepsB)
+            assertTrue("distinct stable sibling editor must not be over-blocked: ${okSiblingB.summary}", okSiblingB.success)
+            assertEquals(3, hSiblingB.touched.size)
+        }
+    }
+
+    // === R4 P2 #1: Invalid requests across 64 distinct editors consume 0 ledger slots -> 65th valid request succeeds ===
+    @Test fun p1a_14_invalidRequestsAcross64EditorsDoNotConsumeLedgerSlots() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        for (i in 1..InitialProofRenewalLedger.MAX_TRACKED_GOALS) {
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "invalid-req-editor-$i")
+            }
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            // Missing "text" field fails pre-request validation before dispatch -> must NOT consume a slot!
+            val invalidRes = h.control.visualKeySequence(buildJsonObject {
+                put("session_id", h.active.id)
+                put("observation_id", obsId)
+                put("visual_id", visId)
+                put("visual_target_confirmed", true)
+                put("steps", steps)
+            })
+            assertFalse("editor $i invalid request must fail", invalidRes.success)
+            assertEquals("keyboard_text_required", invalidRes.summary)
+            assertTrue(h.touched.isEmpty())
+        }
+        assertEquals(0, sharedLedger.trackedGoalCount())
+
+        // 65th editor with a valid fresh-proof request succeeds cleanly!
+        val h65 = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "valid-editor-65")
+        }
+        val (obs65, vis65, steps65) = h65.observeSequence("가 ")
+        val ok65 = h65.runSequence("가 ", null, obs65, vis65, steps65)
+        assertTrue("65th valid editor must succeed after 64 invalid requests: ${ok65.summary}", ok65.success)
+        assertEquals(1, sharedLedger.trackedGoalCount())
+        assertEquals(3, h65.touched.size)
+    }
+
+    // === R4 P1 #1: Bidirectional native:X <-> resource:Y alias UNKNOWN lock without consuming 2 goal slots or blocking sibling ===
+    @Test fun p1a_15_nativeAndResourceAliasTransitionBlocksUnknownBidirectionallyWithoutOverblockingSibling() = runBlocking {
+        // Case A: native:X + resource:Y goes UNKNOWN -> re-observed with resource:Y only -> blocked (fresh & expired, 0 dispatch)
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hNativeAndRes = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "native-x", resourceId = "com.android.chrome:id/alias_bar")
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = hNativeAndRes.observeSequence("가 ")
+            val unknownRes = hNativeAndRes.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, sharedLedger.trackedGoalCount()) // single goal slot!
+            assertEquals(1, sharedLedger.trackedUnknownAliasCount())
+
+            // Re-observed with resource:Y only (nativeEditorId disappears)
+            val hResOnly = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/alias_bar")
+            }
+            val (obs2, vis2, steps2) = hResOnly.observeSequence("가 ")
+            val blockedFresh = hResOnly.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals("unknown_outcome_locked", blockedFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hResOnly.touched.isEmpty())
+
+            val (obs3, vis3, steps3) = hResOnly.observeSequence("가 ")
+            val capturesBefore3 = hResOnly.visualCaptures
+            hResOnly.nowMs += 12_000L
+            val blockedExpired = hResOnly.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+            assertEquals(capturesBefore3, hResOnly.visualCaptures)
+            assertTrue(hResOnly.touched.isEmpty())
+
+            // Distinct sibling editor (native:B + resource:B) is NOT blocked!
+            val hSibling = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "native-b", resourceId = "com.android.chrome:id/other_bar")
+            }
+            val (obsB, visB, stepsB) = hSibling.observeSequence("가 ")
+            val okSibling = hSibling.runSequence("가 ", null, obsB, visB, stepsB)
+            assertTrue("distinct sibling must succeed: ${okSibling.summary}", okSibling.success)
+            assertEquals(3, hSibling.touched.size)
+        }
+
+        // Case B: resource:Y only goes UNKNOWN -> re-observed with native:X + resource:Y -> blocked (fresh & expired, 0 dispatch)
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hResOnly = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/alias_bar_2")
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = hResOnly.observeSequence("가 ")
+            val unknownRes = hResOnly.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+
+            val hNativeAndRes = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "native-x-2", resourceId = "com.android.chrome:id/alias_bar_2")
+            }
+            val (obs2, vis2, steps2) = hNativeAndRes.observeSequence("가 ")
+            val blockedFresh = hNativeAndRes.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals("unknown_outcome_locked", blockedFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertTrue(hNativeAndRes.touched.isEmpty())
+
+            val (obs3, vis3, steps3) = hNativeAndRes.observeSequence("가 ")
+            val capturesBefore3 = hNativeAndRes.visualCaptures
+            hNativeAndRes.nowMs += 12_000L
+            val blockedExpired = hNativeAndRes.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+            assertEquals(capturesBefore3, hNativeAndRes.visualCaptures)
+            assertTrue(hNativeAndRes.touched.isEmpty())
+        }
+
+        // Case C (R4 P1 #1): native:X + DUPLICATE resource:Y goes UNKNOWN -> next observation drops native:X
+        // AND resource:Y becomes unique -> MUST still be blocked (0 renewal, 0 dispatch), while sibling resource:B succeeds!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val duplicateSibling = ControlNode(
+                id = 2, text = "", resourceId = "com.android.chrome:id/dup_alias_bar",
+                className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val hDup = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = "native-dup-x", resourceId = "com.android.chrome:id/dup_alias_bar")
+                extraNodes = listOf(duplicateSibling)
+                forceUnknownOnPerform = true
+            }
+            val (obs1, vis1, steps1) = hDup.observeSequence("가 ")
+            val unknownRes = hDup.runSequence("가 ", null, obs1, vis1, steps1)
+            assertFalse(unknownRes.success)
+            assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, sharedLedger.trackedUnknownAliasCount())
+
+            // Next observation: nativeEditorId disappears AND duplicate sibling is gone (resource:Y is now unique)
+            val hUniqueRes = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/dup_alias_bar")
+                extraNodes = emptyList()
+            }
+            val (obs2, vis2, steps2) = hUniqueRes.observeSequence("가 ")
+            val blockedFresh = hUniqueRes.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals("unknown_outcome_locked", blockedFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hUniqueRes.touched.isEmpty())
+
+            // Distinct sibling with different resourceId (resource:other_bar) is unaffected!
+            val hOtherSibling = Harness(ledger = sharedLedger, active = ControlSession().apply { start() }).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/other_bar_c")
+            }
+            val (obsB, visB, stepsB) = hOtherSibling.observeSequence("가 ")
+            val okSibling = hOtherSibling.runSequence("가 ", null, obsB, visB, stepsB)
+            assertTrue("distinct resourceId sibling must succeed: ${okSibling.summary}", okSibling.success)
+            assertEquals(3, hOtherSibling.touched.size)
+        }
+    }
+
+    // === R4 P1 #2: External visual_key_sequence attaches PreTouchBoundaryGuard -> consent revocation blocks dispatchGesture ===
+    @Test fun p1a_16_externalVisualKeySequenceEnforcesPreTouchBoundaryGuardOnConsentRevocationRightBeforeDispatch() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val h = Harness()
+            var boundaryPresent = false
+            var dispatchGestureCalls = 0
+            var gateRefusal: String? = null
+            val gatedPort = object : ControlPort by h {
+                override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
+                    val boundary = GestureDispatchGate.resolveBoundaryRefusal(kotlinx.coroutines.currentCoroutineContext())
+                    boundaryPresent = boundary != null
+                    var refused: String? = null
+                    val admitted = GestureDispatchGate.guardAndDispatch(
+                        session = { h.active },
+                        expectedEpoch = h.active.epoch,
+                        active = { true },
+                        boundaryRefusal = boundary,
+                        policyRefusal = {
+                            // Session stays ACTIVE and proof TTL is valid; ONLY image consent is revoked right before dispatch!
+                            ImageRevocationAuthority.revokeConsent()
+                            null
+                        },
+                        proof = frame.visual,
+                        nowMs = { h.nowMs },
+                        onRefused = { refused = it },
+                        onMarkDispatch = {},
+                        onDispatch = { dispatchGestureCalls++ },
+                    )
+                    gateRefusal = refused
+                    return if (admitted) {
+                        h.perform(frame, input, node)
+                    } else {
+                        ControlEffect(attempted = false, acknowledged = false, reason = refused ?: "refused")
+                    }
+                }
+            }
+            val ctrl = GenericControl(gatedPort, { h.allowed }, now = { h.nowMs })
+            val obs = ctrl.observe(includeImage = true, imageScope = "keyboard", keyboardSequenceLabels = listOf("ㄱ", "ㅏ", "Space"))
+            val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+            val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val nodesByKey = obs.data["nodes"]!!.jsonArray.map { it.jsonObject }.associateBy { it["keyboard_key"]!!.jsonPrimitive.content }
+            val steps = JsonArray(listOf("ㄱ", "ㅏ", "Space").map { label ->
+                val n = nodesByKey.getValue(label)
+                val b = KeyboardImageFallbackPolicy.bounds(n["bounds"]!!.jsonPrimitive.content)!!
+                buildJsonObject {
+                    put("label", label)
+                    put("node_id", n["node_id"]!!.jsonPrimitive.int)
+                    put("image_rect", JsonArray(listOf(b.left, b.top, b.right, b.bottom).map(::JsonPrimitive)))
+                }
+            })
+            val res = ctrl.visualKeySequence(buildJsonObject {
+                put("session_id", h.active.id)
+                put("observation_id", obsId)
+                put("visual_id", visId)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", steps)
+            })
+            assertTrue("external visual_key_sequence must attach PreTouchBoundaryGuard", boundaryPresent)
+            assertFalse(res.success)
+            assertEquals("screen_share_revoked", gateRefusal)
+            assertEquals(0, dispatchGestureCalls)
+            assertEquals(false, res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h.touched.isEmpty())
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
+    // === R4 P2 #1: Expired proof with invalid steps count across 64 editors consumes 0 ledger slots -> 65th valid renewal succeeds ===
+    @Test fun p1a_17_expiredProofWithInvalidStepsAcross64EditorsConsumesZeroLedgerSlots() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        for (i in 1..InitialProofRenewalLedger.MAX_TRACKED_GOALS) {
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "expired-bad-steps-$i")
+            }
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            val capturesBefore = h.visualCaptures
+            h.nowMs += 12_000L
+            // Mismatched steps count (1 step for 3-key "가 ") MUST be rejected BEFORE ledger claim()!
+            val badSteps = JsonArray(listOf(steps[0]))
+            val badRes = h.runSequence("가 ", null, obsId, visId, badSteps)
+            assertFalse("editor $i mismatched steps must fail", badRes.success)
+            assertEquals("keyboard_sequence_limit", badRes.summary)
+            assertEquals(capturesBefore, h.visualCaptures)
+            assertTrue(h.touched.isEmpty())
+        }
+        assertEquals(0, sharedLedger.trackedGoalCount())
+
+        // 65th editor with expired proof + valid steps renews and completes cleanly!
+        val h65 = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "expired-valid-65")
+        }
+        val (obs65, vis65, steps65) = h65.observeSequence("가 ")
+        h65.nowMs += 12_000L
+        val ok65 = h65.runSequence("가 ", null, obs65, vis65, steps65)
+        assertTrue("65th valid expired renewal must succeed: ${ok65.summary}", ok65.success)
+        assertEquals(JsonPrimitive(1), ok65.data["initial_proof_renewals"])
+        assertEquals(1, sharedLedger.trackedGoalCount())
+        assertEquals(3, h65.touched.size)
+    }
+
+    // === P1-② (R4): In-flight perform() exception / CancellationException locks UNKNOWN across new observe & new session ===
+    @Test fun p1a_10_inFlightPerformExceptionAndCancellationLockGoalAcrossNewObserveAndNewSession() = runBlocking {
+        for (throwable in listOf(
+            kotlinx.coroutines.CancellationException("cancelled_mid_key"),
+            IllegalStateException("binder_crash_mid_key"),
+        )) {
+            val sharedLedger = InitialProofRenewalLedger()
+            val session1 = ControlSession().apply { start() }
+            val h1 = Harness(ledger = sharedLedger, active = session1)
+            val (obs1, vis1, steps1) = h1.observeSequence("가 ")
+            h1.onBeforePerform = { throw throwable }
+            var caught: Throwable? = null
+            try {
+                h1.runSequence("가 ", null, obs1, vis1, steps1)
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue("expected throwable to propagate", caught != null)
+
+            // Subsequent request on SAME editor with brand-new observation AND brand-new session -> 0 renewal, 0 dispatch!
+            val session2 = ControlSession().apply { start() }
+            val h2 = Harness(ledger = sharedLedger, active = session2)
+            val (obs2, vis2, steps2) = h2.observeSequence("가 ")
+            val capturesBefore2 = h2.visualCaptures
+            h2.nowMs += 12_000L
+            val blockedExpired = h2.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+            assertEquals("unknown_outcome_locked", blockedExpired.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(0), blockedExpired.data["initial_proof_renewals"])
+            assertEquals(capturesBefore2, h2.visualCaptures)
+            assertTrue(h2.touched.isEmpty())
+
+            // Fresh proof on new session ALSO blocked with 0 dispatch!
+            val (obs3, vis3, steps3) = h2.observeSequence("가 ")
+            val blockedFresh = h2.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+            assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h2.touched.isEmpty())
+        }
+    }
+
+    // === P1-③ (R4+Copilot): Real GestureDispatchGate passes Stage 1 at 9,999ms, expires at 10,001ms inside policyRefusal -> 0 dispatchGesture ===
+    @Test fun p1a_11_preGestureProofTtlRecheckRefusesExpiryAtFinalTapBoundaryAfterEntryPasses() = runBlocking {
+        val h = Harness()
+        val capturedFrame = h.capture()
+        val proof = checkNotNull(h.visualKeyboard(capturedFrame))
+        val session = ControlSession().apply { start() }
+
+        // Direct policy contract checks
+        assertNull(VisualActionPolicy.preGestureProofTtlRefusal(proof, proof.at + 9_999L))
+        assertNull(VisualActionPolicy.preGestureProofTtlRefusal(proof, proof.at + 10_000L))
+        assertEquals("image_expired", VisualActionPolicy.preGestureProofTtlRefusal(proof, proof.at + 10_001L))
+        assertEquals("image_clock_invalid", VisualActionPolicy.preGestureProofTtlRefusal(proof, proof.at - 1L))
+        assertEquals("image_expired", VisualActionPolicy.preGestureProofTtlRefusal(null, proof.at))
+
+        // Real production GestureDispatchGate.guardAndDispatch:
+        // Enters at 9,999ms (Stage 1 passes, policyRefusal runs), clock crosses 10,001ms inside policyRefusal ->
+        // Stage 2 immediately refuses with "image_expired" and ZERO onMarkDispatch / dispatchGesture calls!
+        var clock = proof.at + 9_999L
+        var policyCalls = 0
+        var markCalls = 0
+        var dispatchGestureCalls = 0
+        var refusedReason: String? = null
+        val admittedExpired = GestureDispatchGate.guardAndDispatch(
+            session = { session },
+            expectedEpoch = session.epoch,
+            active = { true },
+            policyRefusal = {
+                policyCalls++
+                clock += 2L // 9,999ms -> 10,001ms right before final OS dispatchGesture!
+                null
+            },
+            proof = proof,
+            nowMs = { clock },
+            onRefused = { refusedReason = it },
+            onMarkDispatch = { markCalls++ },
+            onDispatch = { dispatchGestureCalls++ },
+        )
+        assertFalse(admittedExpired)
+        assertEquals(1, policyCalls)
+        assertEquals("image_expired", refusedReason)
+        assertEquals(0, markCalls)
+        assertEquals(0, dispatchGestureCalls)
+
+        // Clock moves backward inside policyRefusal -> "image_clock_invalid" with 0 dispatchGesture!
+        var backClock = proof.at + 5_000L
+        var backRefused: String? = null
+        var backDispatches = 0
+        val admittedClockInvalid = GestureDispatchGate.guardAndDispatch(
+            session = { session },
+            expectedEpoch = session.epoch,
+            active = { true },
+            policyRefusal = {
+                backClock = proof.at - 1L
+                null
+            },
+            proof = proof,
+            nowMs = { backClock },
+            onRefused = { backRefused = it },
+            onMarkDispatch = { backDispatches++ },
+            onDispatch = { backDispatches++ },
+        )
+        assertFalse(admittedClockInvalid)
+        assertEquals("image_clock_invalid", backRefused)
+        assertEquals(0, backDispatches)
+
+        // Already expired before entry (10,001ms) -> Stage 1 fail-fast with 0 Binder/policyRefusal calls and 0 dispatchGesture!
+        var fastPolicyCalls = 0
+        var fastDispatches = 0
+        var fastRefused: String? = null
+        val admittedFailFast = GestureDispatchGate.guardAndDispatch(
+            session = { session },
+            expectedEpoch = session.epoch,
+            active = { true },
+            policyRefusal = { fastPolicyCalls++; null },
+            proof = proof,
+            nowMs = { proof.at + 10_001L },
+            onRefused = { fastRefused = it },
+            onMarkDispatch = { fastDispatches++ },
+            onDispatch = { fastDispatches++ },
+        )
+        assertFalse(admittedFailFast)
+        assertEquals("image_expired", fastRefused)
+        assertEquals(0, fastPolicyCalls)
+        assertEquals(0, fastDispatches)
+
+        // R4 P1 #2: Passes evaluateTwoStageRefusal at 9,999ms -> clock crosses 10,001ms INSIDE onMarkDispatch() ->
+        // post-mark gate refuses with "image_expired" and ZERO onDispatch (dispatchGesture) calls!
+        var postMarkClock = proof.at + 9_999L
+        var postMarkPolicyCalls = 0
+        var postMarkMarkCalls = 0
+        var postMarkDispatchCalls = 0
+        var postMarkRefused: String? = null
+        val admittedPostMark = GestureDispatchGate.guardAndDispatch(
+            session = { session },
+            expectedEpoch = session.epoch,
+            active = { true },
+            policyRefusal = { postMarkPolicyCalls++; null },
+            proof = proof,
+            nowMs = { postMarkClock },
+            onRefused = { postMarkRefused = it },
+            onMarkDispatch = {
+                postMarkMarkCalls++
+                postMarkClock += 2L // 9,999ms -> 10,001ms inside onMarkDispatch() right before onDispatch()!
+            },
+            onDispatch = { postMarkDispatchCalls++ },
+        )
+        assertFalse(admittedPostMark)
+        assertEquals(1, postMarkPolicyCalls)
+        assertEquals(1, postMarkMarkCalls)
+        assertEquals("image_expired", postMarkRefused)
+        assertEquals(0, postMarkDispatchCalls)
+    }
+
+    // === P1-A Test ③: 12 distinct checkpoints succeed, 13th blocked with goal_cap (0 recapture, 0 dispatch) ===
+    @Test fun p1a_3_twelveDistinctCheckpointsSucceedAndThirteenthBlockedWithGoalCap() = runBlocking {
+        val h = Harness()
+        var prefix: String? = null
+        for (i in 1..12) {
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            h.nowMs += 12_000L
+            val res = h.runSequence("가 ", prefix, obsId, visId, steps)
+            assertTrue("round $i failed: ${res.summary}", res.success)
+            assertEquals(JsonPrimitive(i), res.data["initial_proof_renewal_budget_used"])
+            assertEquals(JsonPrimitive(12), res.data["initial_proof_renewal_budget_max"])
+            assertEquals(JsonPrimitive(0), res.data["recovery_budget_total"])
+            prefix = h.editor.text
+        }
+        val touchedBefore13 = h.touched.size
+        val (obs13, vis13, steps13) = h.observeSequence("가 ")
+        val capturesBefore13 = h.visualCaptures
+        h.nowMs += 12_000L
+        val blocked13 = h.runSequence("가 ", prefix, obs13, vis13, steps13)
+        assertFalse(blocked13.success)
+        assertEquals("initial_proof_renewal_budget_exhausted", blocked13.summary)
+        assertEquals("goal_cap", blocked13.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(JsonPrimitive(12), blocked13.data["initial_proof_renewal_budget_used"])
+        assertEquals(JsonPrimitive(12), blocked13.data["initial_proof_renewal_budget_max"])
+        assertEquals(capturesBefore13, h.visualCaptures) // 0 recapture
+        assertEquals(touchedBefore13, h.touched.size) // 0 dispatch
+    }
+
+    // === P1-A Test ④: Runtime recovery exhausted (3/3) -> 4th blocked without touching initial renewal count ===
+    @Test fun p1a_4_runtimeRecoveryExhaustionDoesNotAffectInitialProofRenewalBudget() = runBlocking {
+        val h = Harness()
+        // First do 1 expired initial renewal -> initial_proof_renewal_budget_used = 1, runtime = 0
+        val (obs1, vis1, steps1) = h.observeSequence("가 ")
+        h.nowMs += 12_000L
+        assertTrue(h.runSequence("가 ", null, obs1, vis1, steps1).success)
+
+        // Now trigger 4 runtime pre-touch display refusals on next segment (fresh proof, 0 initial renewal)
+        val (obs2, vis2, steps2) = h.observeSequence("나 ")
+        h.forceRuntimeDisplayRefusalCount = 4
+        val res = h.runSequence("나 ", "가 ", obs2, vis2, steps2)
+        assertFalse(res.success)
+        assertEquals(
+            "attempt_cap",
+            res.data["last_inner_recovery_decision"]?.jsonObject?.get("rejection_reason")?.jsonPrimitive?.content,
+        )
+        assertEquals(JsonPrimitive(3), res.data["recovery_budget_total"])
+        assertEquals(JsonPrimitive(3), res.data["pre_touch_retries"])
+        assertEquals(JsonPrimitive(0), res.data["initial_proof_renewals"])
+        assertEquals(JsonPrimitive(1), res.data["initial_proof_renewal_budget_used"]) // unchanged!
+    }
+
+    // === P1-A Test ⑤: 10s TTL boundary (9999/10000/10001ms + expiry right before OS submission) ===
+    @Test fun p1a_5_tenSecondTtlBoundaryAndPreDispatchExpiry() = runBlocking {
+        // 9999ms and 10000ms succeed without renewal
+        for (age in listOf(9_999L, 10_000L)) {
+            val h = Harness()
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            h.nowMs += age
+            val res = h.runSequence("가 ", null, obsId, visId, steps)
+            assertTrue("age=$age failed: ${res.summary}", res.success)
+            assertEquals(JsonPrimitive(0), res.data["initial_proof_renewals"])
+        }
+        // 10001ms triggers initial renewal (fresh proof), and if renewed proof is already 10001ms old -> refused
+        run {
+            val h = Harness()
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            h.nowMs += 10_001L
+            // Valid renewal succeeds
+            val ok = h.runSequence("가 ", null, obsId, visId, steps)
+            assertTrue(ok.summary, ok.success)
+            assertEquals(JsonPrimitive(1), ok.data["initial_proof_renewals"])
+        }
+        // Proof crosses 10s TTL right before OS submission (during actionNative before port.perform) -> 0 OS dispatch!
+        run {
+            val h = Harness()
+            val obs = h.control.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "ㄱ")
+            val obsId = obs.data["observation_id"]!!.jsonPrimitive.content
+            val visId = obs.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val node = obs.data["nodes"]!!.jsonArray.single().jsonObject
+            val b = KeyboardImageFallbackPolicy.bounds(node["bounds"]!!.jsonPrimitive.content)!!
+            // At 10_000ms it passes line 2129, then advancing clock during presentation/before perform must fail at pre-perform TTL check!
+            var calls = 0
+            val tickingPort = object : ControlPort by h {
+                override suspend fun presentation(phase: ControlSession.VisualPhase, expectedEpoch: Long?) {
+                    if (phase == ControlSession.VisualPhase.EXECUTING && calls++ == 0) {
+                        h.nowMs += 2L // 10_000 -> 10_002 right before perform()!
+                    }
+                }
+            }
+            val ctrl = GenericControl(tickingPort, { true }, now = { h.nowMs })
+            val obs2 = ctrl.observe(includeImage = true, imageScope = "keyboard", keyboardKeyExact = "ㄱ")
+            val o2 = obs2.data["observation_id"]!!.jsonPrimitive.content
+            val v2 = obs2.data["visual"]!!.jsonObject["visual_id"]!!.jsonPrimitive.content
+            val n2 = obs2.data["nodes"]!!.jsonArray.single().jsonObject
+            val b2 = KeyboardImageFallbackPolicy.bounds(n2["bounds"]!!.jsonPrimitive.content)!!
+            h.nowMs += 10_000L
+            val res = ctrl.action(buildJsonObject {
+                put("action", "visual_key")
+                put("session_id", h.active.id)
+                put("observation_id", o2)
+                put("visual_id", v2)
+                put("visual_target_confirmed", true)
+                put("node_id", n2["node_id"]!!.jsonPrimitive.int)
+                put("image_rect", JsonArray(listOf(b2.left, b2.top, b2.right, b2.bottom).map(::JsonPrimitive)))
+            })
+            assertFalse(res.success)
+            assertEquals("visual_proof_invalid_or_expired", res.data["reason_code"]?.jsonPrimitive?.content)
+            assertEquals(false, res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h.touched.isEmpty())
+            assertTrue(obsId.isNotEmpty() && visId.isNotEmpty() && b.valid)
+        }
+    }
+
+    // === P1-A Test ⑥: 60s reviewed-evidence limit (60000 ok, 60001 expired, crossing 60s mid-recapture -> observation_expired, 0 dispatch) ===
+    @Test fun p1a_6_sixtySecondReviewLimitBeforeAndDuringRecapture() = runBlocking {
+        // 60_000ms exactly -> allowed
+        run {
+            val h = Harness()
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            h.nowMs += 60_000L
+            val res = h.runSequence("가 ", null, obsId, visId, steps)
+            assertTrue(res.summary, res.success)
+            assertEquals(JsonPrimitive(1), res.data["initial_proof_renewals"])
+        }
+        // 60_001ms -> observation_expired with 0 recapture and 0 dispatch
+        run {
+            val h = Harness()
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            val capturesBefore = h.visualCaptures
+            h.nowMs += 60_001L
+            val res = h.runSequence("가 ", null, obsId, visId, steps)
+            assertFalse(res.success)
+            assertEquals("observation_expired", res.summary)
+            assertEquals(capturesBefore, h.visualCaptures)
+            assertTrue(h.touched.isEmpty())
+        }
+        // Starts at 59_500ms, crosses 60_000ms DURING recapture -> discards new capture, returns observation_expired, 0 dispatch
+        run {
+            val h = Harness()
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            h.nowMs += 59_500L
+            h.onVisualKeyboard = { h.nowMs += 600L } // 59_500 + 600 = 60_100 during recapture!
+            val res = h.runSequence("가 ", null, obsId, visId, steps)
+            assertFalse(res.success)
+            assertEquals("observation_expired", res.summary)
+            assertEquals(false, res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h.touched.isEmpty())
+        }
+    }
+
+    // === P1-A Test ⑦: Single-field tampering during initial proof renewal rejected (0 dispatch, 0 runtime charge) ===
+    @Test fun p1a_7_singleFieldTamperingDuringInitialRenewalRefusedWithZeroDispatchAndZeroRuntimeCharge() = runBlocking {
+        val mutations = listOf<Pair<String, Harness.() -> Unit>>(
+            "allowed_false" to { allowed = false },
+            "session_epoch_changed" to { active.pause() },
+            "consent_revoked" to { ImageRevocationAuthority.revokeConsent() },
+            "editor_replaced" to { editor = editor.copy(nativeEditorId = "different-editor") },
+            "caret_or_text_changed" to { editor = editor.copy(text = "x", selectionStart = 1, selectionEnd = 1) },
+            "window_changed" to { windowId = 99 },
+            "ime_owner_changed" to { imePackage = "com.other.ime" },
+            "geometry_changed" to { keyOffset = 8 },
+            "pixel_hash_changed" to { pixelHash = "kb-pixels-tampered" },
+            "non_increasing_display_generation" to { /* display_window_changed without increasing displayGeneration */ },
+        )
+        for ((name, mutate) in mutations) {
+            val h = Harness()
+            if (name == "non_increasing_display_generation") {
+                h.forceSourceFailureOnInitial = true
+            }
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            if (name != "non_increasing_display_generation") {
+                h.nowMs += 12_000L
+            }
+            h.onNextCapture = { h.mutate() }
+            val res = h.runSequence("가 ", null, obsId, visId, steps)
+            assertFalse("mutation=$name must fail", res.success)
+            assertEquals("mutation=$name must not dispatch", 0, h.touched.size)
+            assertEquals("mutation=$name action_attempted", false, res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals("mutation=$name runtime recovery must be 0", JsonPrimitive(0), res.data["recovery_budget_total"])
+            assertEquals("mutation=$name pre_touch_retries must be 0", JsonPrimitive(0), res.data["pre_touch_retries"])
+        }
+        ImageRevocationAuthority.grantConsent()
+        Unit
+    }
+
+    // === P1-A Test ⑧: 1-key UNKNOWN locks goal -> subsequent same-goal request blocked (0 renewal, 0 dispatch) ===
+    @Test fun p1a_8_unknownAfterKeySubmissionLocksGoalAgainstFollowUpRenewalsAndDispatches() = runBlocking {
+        val h = Harness()
+        val (obs1, vis1, steps1) = h.observeSequence("가 ")
+        h.forceUnknownOnPerform = true
+        val unknownRes = h.runSequence("가 ", null, obs1, vis1, steps1)
+        assertFalse(unknownRes.success)
+        assertEquals(true, unknownRes.data["action_attempted"]?.jsonPrimitive?.boolean)
+        assertEquals(true, unknownRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals(1, h.touched.size)
+
+        // Follow-up expired request on same goal -> MUST be blocked immediately with 0 renewal, 0 recapture, 0 dispatch
+        h.forceUnknownOnPerform = false
+        val (obs2, vis2, steps2) = h.observeSequence("가 ")
+        val capturesBefore2 = h.visualCaptures
+        h.nowMs += 12_000L
+        val blockedExpired = h.runSequence("가 ", null, obs2, vis2, steps2)
+        assertFalse(blockedExpired.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedExpired.summary)
+        assertEquals("unknown_outcome_locked", blockedExpired.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(JsonPrimitive(0), blockedExpired.data["initial_proof_renewals"])
+        assertEquals(capturesBefore2, h.visualCaptures)
+        assertEquals(1, h.touched.size)
+
+        // Follow-up fresh-proof request on same goal -> ALSO blocked with 0 dispatch!
+        val (obs3, vis3, steps3) = h.observeSequence("가 ")
+        val blockedFresh = h.runSequence("가 ", null, obs3, vis3, steps3)
+        assertFalse(blockedFresh.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedFresh.summary)
+        assertEquals(false, blockedFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+        assertEquals(1, h.touched.size)
+    }
+
+    // === P1-5 Tests (3 cases): cursor_proof_failure 5-enum projection only when selection_source == unverified ===
+    @Test fun p1_5_unverifiedSelectionExposesAllFiveCursorProofFailureEnums() = runBlocking {
+        val expected = listOf(
+            CursorProofFailure.SCREEN_CHANGE_RACE to "screen_change_race",
+            CursorProofFailure.IPC_NULL to "ipc_null",
+            CursorProofFailure.NONEMPTY_OR_SELECTION to "nonempty_or_selection",
+            CursorProofFailure.EDITOR_MISMATCH to "editor_mismatch",
+            CursorProofFailure.UNAVAILABLE to "unavailable",
+        )
+        for ((failure, code) in expected) {
+            val h = Harness().apply {
+                unverifiedSelection = true
+                cursorProofFailure = failure
+            }
+            val obs = h.control.observe()
+            assertTrue(obs.success)
+            val kb = obs.data["keyboard"]!!.jsonObject
+            assertEquals("unverified", kb["selection_source"]?.jsonPrimitive?.content)
+            assertEquals(code, kb["cursor_proof_failure"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test fun p1_5_boundEmptyEditorAndAccessibilityOmitCursorProofFailureKey() = runBlocking {
+        // bound_empty_editor -> key MUST be absent even if frame.cursorProofFailure is non-null
+        run {
+            val h = Harness().apply {
+                unverifiedSelection = true
+                boundEmptyCursorGeneration = 42L
+                cursorProofFailure = CursorProofFailure.IPC_NULL
+            }
+            val kb = h.control.observe().data["keyboard"]!!.jsonObject
+            assertEquals("bound_empty_editor", kb["selection_source"]?.jsonPrimitive?.content)
+            assertFalse(kb.containsKey("cursor_proof_failure"))
+        }
+        // accessibility -> key MUST be absent
+        run {
+            val h = Harness().apply {
+                unverifiedSelection = false
+                boundEmptyCursorGeneration = null
+                cursorProofFailure = CursorProofFailure.SCREEN_CHANGE_RACE
+            }
+            val kb = h.control.observe().data["keyboard"]!!.jsonObject
+            assertEquals("accessibility", kb["selection_source"]?.jsonPrimitive?.content)
+            assertFalse(kb.containsKey("cursor_proof_failure"))
+        }
+        // unverified with null failure -> key MUST be absent
+        run {
+            val h = Harness().apply {
+                unverifiedSelection = true
+                cursorProofFailure = null
+            }
+            val kb = h.control.observe().data["keyboard"]!!.jsonObject
+            assertEquals("unverified", kb["selection_source"]?.jsonPrimitive?.content)
+            assertFalse(kb.containsKey("cursor_proof_failure"))
+        }
+    }
+
+    @Test fun p1_5_keyboardObserveJsonContainsNoUntrustedStrings() = runBlocking {
+        val h = Harness().apply {
+            unverifiedSelection = true
+            cursorProofFailure = CursorProofFailure.EDITOR_MISMATCH
+            editor = editor.copy(text = "https://private.invalid/secret private_draft_123")
+        }
+        val kb = h.control.observe().data["keyboard"]!!.jsonObject
+        val serialized = kb.toString()
+        assertEquals("unverified", kb["selection_source"]?.jsonPrimitive?.content)
+        assertEquals("editor_mismatch", kb["cursor_proof_failure"]?.jsonPrimitive?.content)
+        assertNull(kb["text"])
+        assertFalse(serialized.contains("private.invalid"))
+        assertFalse(serialized.contains("private_draft_123"))
+    }
+}

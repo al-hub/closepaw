@@ -452,7 +452,8 @@ class DebugQaRunnerService : Service() {
                             }
                         }
                     }, request, batchId, projection, run, priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
-                        projectionLeaseElapsedMs = projectionLeaseElapsedMs)
+                        projectionLeaseElapsedMs = projectionLeaseElapsedMs,
+                        repetitionIndex = index + 1)
                     results += result
                     val step = DebugQaCanonicalPersistence.resolveBatchStepOutcome(request.mode, index, result)
                     terminal = step.batchState

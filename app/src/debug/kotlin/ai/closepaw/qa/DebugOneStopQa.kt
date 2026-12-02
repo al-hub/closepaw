@@ -723,6 +723,7 @@ internal object DebugOneStopQa {
         val omniboxBackAttempts: Int = 0,
         val backContextRefusalDetail: String? = null,
         val backStepFacts: List<JsonObject> = emptyList(),
+        val prepTiming: DebugQaPrepTimings = DebugQaPrepTimings(),
     )
 
     internal suspend fun prepareChromeEditorWithSeam(
@@ -736,6 +737,7 @@ internal object DebugOneStopQa {
         pause: suspend (Long) -> Unit = { delay(it) },
         priorVerifiedBenchmarkText: String? = null,
         onFocusFailure: (ChromeFocusDiagnostic, Boolean, Boolean) -> Unit = { _, _, _ -> },
+        monotonicMs: () -> Long = { SystemClock.elapsedRealtime() },
     ): ChromeReady = prepareChromeEditorCore(
         capture = capture,
         inspectWindow = inspectWindow,
@@ -747,6 +749,7 @@ internal object DebugOneStopQa {
         pause = pause,
         priorVerifiedBenchmarkText = priorVerifiedBenchmarkText,
         onFocusFailure = onFocusFailure,
+        monotonicMs = monotonicMs,
     )
 
     private suspend fun prepareChromeEditorCore(
@@ -760,7 +763,12 @@ internal object DebugOneStopQa {
         pause: suspend (Long) -> Unit = { delay(it) },
         priorVerifiedBenchmarkText: String? = null,
         onFocusFailure: (ChromeFocusDiagnostic, Boolean, Boolean) -> Unit = { _, _, _ -> },
+        monotonicMs: () -> Long = { SystemClock.elapsedRealtime() },
     ): ChromeReady {
+        val prepStartedAtMs = monotonicMs()
+        var prepSettlePauseMs = 0L
+        var prepCaptureMs = 0L
+        var prepClickActionMs = 0L
         var nativeRefusal: String? = null
         var diagnostics: ChromeSelectorFacts? = null
         var tabsBefore: Int? = null
@@ -778,20 +786,72 @@ internal object DebugOneStopQa {
         var omniboxBackAttempts = 0
         var backContextRefusalDetail: String? = null
         val backStepFacts = mutableListOf<JsonObject>()
+        suspend fun timedPause(ms: Long) {
+            val started = monotonicMs()
+            try {
+                pause(ms)
+            } finally {
+                prepSettlePauseMs += (monotonicMs() - started).coerceAtLeast(0L)
+            }
+        }
+        suspend fun timedCapture(): ControlFrame {
+            val started = monotonicMs()
+            return try {
+                capture()
+            } finally {
+                prepCaptureMs += (monotonicMs() - started).coerceAtLeast(0L)
+            }
+        }
+        suspend fun timedInspectWindow(): ChromeWindowFacts {
+            val started = monotonicMs()
+            return try {
+                inspectWindow()
+            } finally {
+                prepCaptureMs += (monotonicMs() - started).coerceAtLeast(0L)
+            }
+        }
+        suspend fun timedClickNode(
+            frame: ControlFrame,
+            target: ai.closepaw.chatgpt.control.ControlNode,
+            phase: String,
+            editorFocus: Boolean,
+        ): ChromeActionOutcome {
+            val started = monotonicMs()
+            return try {
+                clickNode(frame, target, phase, editorFocus)
+            } finally {
+                prepClickActionMs += (monotonicMs() - started).coerceAtLeast(0L)
+            }
+        }
+        suspend fun timedDispatchBack(frame: ControlFrame, phase: String): ChromeActionOutcome {
+            val started = monotonicMs()
+            return try {
+                dispatchBack(frame, phase)
+            } finally {
+                prepClickActionMs += (monotonicMs() - started).coerceAtLeast(0L)
+            }
+        }
         fun result(frame: ControlFrame? = null, failure: String? = null) = ChromeReady(
             frame, failure, nativeRefusal, diagnostics, tabsBefore, tabsAfter,
             newTabVerified, newTabEvidence, navigationClicks, focusClicks, unknown,
             chromeReadCount, chromeRecoveryReads, firstChromeRefusal, foregroundFactsAtRefusal,
-            toolbarSamples, omniboxBackAttempts, backContextRefusalDetail, backStepFacts)
+            toolbarSamples, omniboxBackAttempts, backContextRefusalDetail, backStepFacts,
+            DebugQaPrepTimings(
+                prepSettlePauseMs = prepSettlePauseMs.coerceAtLeast(0L),
+                prepCaptureMs = prepCaptureMs.coerceAtLeast(0L),
+                prepClickActionMs = prepClickActionMs.coerceAtLeast(0L),
+                prepTotalMs = (monotonicMs() - prepStartedAtMs).coerceAtLeast(0L),
+            ),
+        )
 
         suspend fun settleChromeTransition(seekToolbar: Boolean = false): ControlFrame {
             val sample = captureChromeTransition(
                 capture = {
-                    capture().also { if (seekToolbar) toolbarSamples += chromeSelectorFacts(it) }
+                    timedCapture().also { if (seekToolbar) toolbarSamples += chromeSelectorFacts(it) }
                 },
-                inspect = inspectWindow,
+                inspect = { timedInspectWindow() },
                 allowed = allowed,
-                pause = { pause(350L) },
+                pause = { timedPause(350L) },
                 onRetry = { reason ->
                     onPhase(if (reason == "chrome_toolbar_settling") "chrome_toolbar_read_only_retry"
                         else "chrome_foreground_read_only_retry")
@@ -831,7 +891,7 @@ internal object DebugOneStopQa {
                 if (editorFocus) onFocusFailure(ChromeFocusDiagnostic("focus_target_ineligible"), false, false)
                 return false
             }
-            val outcome = clickNode(frame, target, phase, editorFocus)
+            val outcome = timedClickNode(frame, target, phase, editorFocus)
             if (outcome.attempted) {
                 if (editorFocus) focusClicks++ else navigationClicks++
             }
@@ -861,7 +921,7 @@ internal object DebugOneStopQa {
                 if (!allowed()) return result(failure = "control_authority_revoked")
                 if (!mayDispatchGuardedOmniboxBack(first, priorBackFrame, priorVerifiedBenchmarkText)) break
                 val beforeBack = first
-                val outcome = dispatchBack(beforeBack, "chrome_omnibox_back_${step}_dispatch")
+                val outcome = timedDispatchBack(beforeBack, "chrome_omnibox_back_${step}_dispatch")
                 if (outcome.attempted) {
                     omniboxBackAttempts++
                     navigationClicks++
@@ -877,7 +937,7 @@ internal object DebugOneStopQa {
                     }
                     return result(failure = "chrome_omnibox_back_unconfirmed")
                 }
-                pause(350L)
+                timedPause(350L)
                 if (!allowed()) return result(failure = "control_authority_revoked")
                 val afterBack = settleChromeTransition(seekToolbar = false)
                 if (!allowed()) return result(failure = "control_authority_revoked")
@@ -920,7 +980,7 @@ internal object DebugOneStopQa {
         if (!allowed()) return result(failure = "control_authority_revoked")
         // Bounded read-only popup resample (max 2 passive retries) ONLY for exact
         // transient read-only capture reasons with unchanged authority; ZERO click replay.
-        var popup = capture()
+        var popup = timedCapture()
         chromeReadCount++
         var popupResamples = 0
         while (popup.reason != null && readOnlyResampleReason(popup.reason) &&
@@ -928,9 +988,9 @@ internal object DebugOneStopQa {
             popupResamples++
             chromeRecoveryReads++
             if (firstChromeRefusal == null) firstChromeRefusal = popup.reason
-            pause(200L)
+            timedPause(200L)
             if (!allowed()) return result(failure = "control_authority_revoked")
-            popup = capture()
+            popup = timedCapture()
             chromeReadCount++
         }
         nativeRefusal = popup.reason
@@ -947,9 +1007,9 @@ internal object DebugOneStopQa {
         onPhase("new_blank_tab_preflight")
         var newTabFrame: ControlFrame? = null
         for (read in 0..2) {
-            pause(if (read == 0) 350L else 250L)
+            timedPause(if (read == 0) 350L else 250L)
             if (!allowed()) return result(failure = "control_authority_revoked")
-            val probe = capture()
+            val probe = timedCapture()
             nativeRefusal = probe.reason
             diagnostics = chromeSelectorFacts(probe)
             if (probe.reason != null && !readOnlyResampleReason(probe.reason))
@@ -977,7 +1037,7 @@ internal object DebugOneStopQa {
         if (first.inputTarget == null || first.keyboard?.packageName != SAMSUNG_IME) {
             if (!runClick(first, target, "chrome_editor_focus_dispatch", editorFocus = true))
                 return result(failure = "chrome_editor_focus_unconfirmed")
-            pause(350L)
+            timedPause(350L)
             if (!allowed()) return result(failure = "control_authority_revoked")
             val focused = settleChromeTransition()
             if (!allowed()) return result(failure = "control_authority_revoked")
@@ -1631,11 +1691,15 @@ internal object DebugOneStopQa {
                     batchId: String, approvedProjection: ProjectionImageLease,
                     approvedRun: DebugQaApprovedRun? = null,
                     priorVerifiedBenchmarkText: String? = null,
-                    projectionLeaseElapsedMs: Long? = null): JsonObject {
+                    projectionLeaseElapsedMs: Long? = null,
+                    repetitionIndex: Int = 1): JsonObject {
         val diagnosticOnly = request.mode.diagnosticOnly
         require(BuildConfig.DEBUG && context.packageName == CaptureQaAcceptance.CANDIDATE)
         val settings = McpExecutionSettings(context)
-        val ctx = RunContext(context, status, request, batchId, diagnosticOnly, approvedRun, projectionLeaseElapsedMs)
+        val ctx = RunContext(
+            context, status, request, batchId, diagnosticOnly, approvedRun,
+            projectionLeaseElapsedMs, repetitionIndex,
+        )
 
         if (CaptureQaAcceptance.setup(context) != "ready") return ctx.stop("debug_qa_setup_required")
         if (!settings.enabled) return ctx.stop("debug_connection_not_enabled")
@@ -1763,6 +1827,12 @@ internal object DebugOneStopQa {
                     ctx.stage = progress.stage
                     ctx.possibleDispatchKey = progress.possibleDispatchKey
                     ctx.knownUnconfirmedSubmissionKey = progress.knownUnconfirmedSubmissionKey
+                    ctx.layoutSwitchAttempts = progress.layoutSwitchAttempts
+                    ctx.layoutSwitchConfirmed = progress.layoutSwitchConfirmed
+                    ctx.layoutSwitchElapsedMs = progress.layoutSwitchElapsedMs
+                    ctx.recoveryAttempts = progress.recoveryAttempts
+                    ctx.actualRecoveryElapsedMs = progress.actualRecoveryElapsedMs
+                    ctx.liveSequenceElapsedMs = progress.sequenceElapsedMs
                     progress.latestEngineCheckpoint?.let { ctx.recordEngineCheckpoint(it) }
                     ctx.checkpoint(reason)
                 }
@@ -1776,6 +1846,11 @@ internal object DebugOneStopQa {
             ctx.possibleDispatchKey = execution.progress.possibleDispatchKey
             ctx.knownUnconfirmedSubmissionKey = execution.progress.knownUnconfirmedSubmissionKey
             ctx.recoveryElapsedMs = execution.recoveryElapsedMs
+            ctx.actualRecoveryElapsedMs = execution.actualRecoveryElapsedMs
+            ctx.recoveryClaimOffsetMs = execution.recoveryClaimOffsetMs
+            ctx.layoutSwitchElapsedMs = execution.layoutSwitchElapsedMs
+            ctx.initialProofRenewals = execution.initialProofRenewals
+            ctx.sequenceTiming = execution.sequenceTiming
             execution.progress.latestEngineCheckpoint?.let { ctx.latestEngineCheckpoint = it }
             if (execution.engineCheckpoints.isNotEmpty()) {
                 ctx.engineCheckpoints.clear()
@@ -1790,7 +1865,7 @@ internal object DebugOneStopQa {
             ctx.finalPhysicalLayout = execution.finalPhysicalLayout
             ctx.layoutSwitchAttempts = execution.layoutSwitchAttempts
             ctx.layoutSwitchConfirmed = execution.layoutSwitchConfirmed
-            ctx.recoveryAttempts += execution.recoveryAttempts
+            ctx.recoveryAttempts = execution.recoveryAttempts
             if (execution.failure != null) {
                 ctx.stop(execution.failure)
             } else {
@@ -1970,6 +2045,7 @@ internal object DebugOneStopQa {
         val diagnosticOnly: Boolean,
         val approvedRun: DebugQaApprovedRun? = null,
         val projectionLeaseElapsedMs: Long? = null,
+        val repetitionIndex: Int = 1,
     ) {
         val runId: String = UUID.randomUUID().toString()
         val stepEvents = mutableListOf<JsonObject>()
@@ -1989,7 +2065,14 @@ internal object DebugOneStopQa {
         var awaitChromeElapsedMs: Long? = null
         var chromePrepareElapsedMs: Long? = null
         var sixKeySequenceElapsedMs: Long? = null
+        var liveSequenceElapsedMs: Long = 0L
         var recoveryElapsedMs: Long? = null
+        var actualRecoveryElapsedMs: Long = 0L
+        var recoveryClaimOffsetMs: Long? = null
+        var layoutSwitchElapsedMs: Long = 0L
+        var initialProofRenewals: Int = 0
+        var prepTiming: DebugQaPrepTimings? = null
+        var sequenceTiming: DebugQaSequenceTimings? = null
         var preflightFacts: EditorPreflightFacts? = null
         var nativePreflightRefusal: String? = null
         var chromeSelectorDiagnostics: ChromeSelectorFacts? = null
@@ -2049,6 +2132,7 @@ internal object DebugOneStopQa {
             chromeBackStepFacts = prepared.backStepFacts
             setupClickAttempts = prepared.focusClicks
             uncertain = prepared.unknown
+            prepTiming = prepared.prepTiming
         }
 
         fun recordStep(stepId: String, statusCode: String, reasonCode: String,
@@ -2122,8 +2206,11 @@ internal object DebugOneStopQa {
             put("reason", reason)
             put("completed_keys", verifiedKeys)
             put("touch_attempts", attempts)
+            put("repetition_index", repetitionIndex.coerceAtLeast(1))
             put("layout_switch_attempts", layoutSwitchAttempts)
             put("layout_switch_confirmed", layoutSwitchConfirmed)
+            put("layout_switch_elapsed_ms", layoutSwitchElapsedMs.coerceAtLeast(0L))
+            put("initial_proof_renewals", initialProofRenewals.coerceAtLeast(0))
             initialPhysicalLayout?.let { put("initial_physical_layout", safeReasonCode(it)) }
             finalPhysicalLayout?.let { put("final_physical_layout", safeReasonCode(it)) }
             put("editor_focus_click_attempts", setupClickAttempts)
@@ -2183,7 +2270,14 @@ internal object DebugOneStopQa {
                 sixKeySequenceElapsedMs = sixKeySequenceElapsedMs,
                 recoveryElapsedMs = recoveryElapsedMs,
                 totalRunElapsedMs = totalElapsed,
+                actualRecoveryElapsedMs = actualRecoveryElapsedMs,
+                recoveryClaimOffsetMs = recoveryClaimOffsetMs,
+                layoutSwitchElapsedMs = layoutSwitchElapsedMs,
             ).json())
+            put("actual_recovery_elapsed_ms", actualRecoveryElapsedMs.coerceAtLeast(0L))
+            recoveryClaimOffsetMs?.let { put("recovery_claim_offset_ms", it.coerceAtLeast(0L)) }
+            prepTiming?.let { put("prep_timing_ms", it.json()) }
+            sequenceTiming?.let { put("sequence_timing_ms", it.json()) }
             latestEngineCheckpoint?.let { put("latest_engine_checkpoint", it) }
             if (engineCheckpoints.isNotEmpty()) put("engine_checkpoints", JsonArray(engineCheckpoints))
             if (checkpointWriteFailures > 0) put("checkpoint_write_failures", checkpointWriteFailures)
@@ -2195,15 +2289,27 @@ internal object DebugOneStopQa {
         }
 
         fun publishLive() {
-            atomicWrite(File(context.filesDir, "debug-qa/live-state.json"), buildJsonObject {
-                put("schema_version", 1)
-                put("run_id", runId)
-                put("state", qaState)
-                put("stage", safeReasonCode(stage))
-                put("error_count", failureCount)
-                put("error_code", firstFailureCode ?: "none")
-                put("updated_at_epoch_ms", System.currentTimeMillis())
-            })
+            atomicWrite(
+                File(context.filesDir, "debug-qa/live-state.json"),
+                DebugQaLiveStatePolicy.build(
+                    runId = runId,
+                    state = qaState,
+                    stage = stage,
+                    errorCount = failureCount,
+                    errorCode = firstFailureCode,
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                    repetitionIndex = repetitionIndex,
+                    repetitionsRequested = request.mode.repetitions,
+                    completedKeys = verifiedKeys,
+                    layoutSwitchAttempts = layoutSwitchAttempts,
+                    layoutSwitchConfirmed = layoutSwitchConfirmed,
+                    layoutSwitchElapsedMs = layoutSwitchElapsedMs,
+                    recoveryAttempts = recoveryAttempts,
+                    actualRecoveryElapsedMs = actualRecoveryElapsedMs,
+                    prepTotalMs = prepTiming?.prepTotalMs ?: chromePrepareElapsedMs ?: 0L,
+                    sequenceElapsedMs = sixKeySequenceElapsedMs ?: liveSequenceElapsedMs,
+                ),
+            )
             status(qaState + ": " + safeReasonCode(stage) + " errors=" + failureCount)
         }
 

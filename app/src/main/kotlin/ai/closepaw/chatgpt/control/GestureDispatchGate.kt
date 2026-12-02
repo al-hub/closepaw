@@ -48,10 +48,16 @@ internal object GestureDispatchGate {
         active: () -> Boolean,
         boundaryRefusal: (() -> String?)? = null,
         policyRefusal: () -> String?,
+        proof: VisualTargetProof? = null,
+        nowMs: () -> Long = System::currentTimeMillis,
+        preDispatchRefusal: (() -> String?)? = null,
     ): String? {
         // Stage 1: pre-Binder fail-fast (zero Binder calls if already refused).
         refusal(session(), expectedEpoch, active())?.let { return it }
         boundaryRefusal?.invoke()?.let { return it }
+        if (proof != null) {
+            VisualActionPolicy.preGestureProofTtlRefusal(proof, nowMs())?.let { return it }
+        }
 
         // OS / Binder policy guards (Keyguard/Power, mutationBlock, packageAllowed).
         val binderRefusal = policyRefusal()
@@ -66,7 +72,12 @@ internal object GestureDispatchGate {
             }
             return binderRefusal
         }
-        return postBoundaryRefusal
+        if (postBoundaryRefusal != null) return postBoundaryRefusal
+        // Final proof TTL & caller pre-dispatch gate immediately before OS dispatchGesture.
+        if (proof != null) {
+            VisualActionPolicy.preGestureProofTtlRefusal(proof, nowMs())?.let { return it }
+        }
+        return preDispatchRefusal?.invoke()
     }
 
     /**
@@ -79,6 +90,9 @@ internal object GestureDispatchGate {
         active: () -> Boolean,
         boundaryRefusal: (() -> String?)? = null,
         policyRefusal: () -> String?,
+        proof: VisualTargetProof? = null,
+        nowMs: () -> Long = System::currentTimeMillis,
+        preDispatchRefusal: (() -> String?)? = null,
         onRefused: (String) -> Unit,
         onMarkDispatch: () -> Unit,
         onDispatch: () -> Unit,
@@ -90,6 +104,9 @@ internal object GestureDispatchGate {
             active = active,
             boundaryRefusal = boundaryRefusal,
             policyRefusal = policyRefusal,
+            proof = proof,
+            nowMs = nowMs,
+            preDispatchRefusal = preDispatchRefusal,
         )
         if (finalRefusal != null) {
             if (active()) onRefused(finalRefusal)
@@ -97,6 +114,16 @@ internal object GestureDispatchGate {
         }
         if (!active()) return false
         onMarkDispatch()
+        // Lock-free, Binder-free final in-memory gate right after onMarkDispatch() and right before OS dispatchGesture.
+        val postMarkRefusal = refusal(session(), expectedEpoch, active())
+            ?: boundaryRefusal?.invoke()
+            ?: preDispatchRefusal?.invoke()
+            ?: proof?.let { VisualActionPolicy.preGestureProofTtlRefusal(it, nowMs()) }
+        if (postMarkRefusal != null) {
+            if (active()) onRefused(postMarkRefusal)
+            return false
+        }
+        if (!active()) return false
         onDispatch()
         return true
     }

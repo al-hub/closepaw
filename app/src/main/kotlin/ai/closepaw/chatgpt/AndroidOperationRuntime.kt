@@ -76,7 +76,11 @@ internal class AndroidOperationRuntime(
             if (pkg in setOf(AndroidGeminiDraftUi.PACKAGE, AndroidGeminiDraftUi.GOOGLE_HOST) &&
                 store.latestOutcomeUnknown("gemini.question.ask")) "dedicated_submission_unresolved" else null
         }, runtime = settings.runtimeControl) { settings.enabled && settings.genericControlEnabled }
-        val genericControl = GenericControl(genericPort, { settings.enabled && settings.genericControlEnabled })
+        val genericControl = GenericControl(
+            genericPort,
+            { settings.enabled && settings.genericControlEnabled },
+            initialProofRenewalLedger = sharedInitialProofRenewalLedger,
+        )
         fun bindResume() {
             AgentService.instance?.remoteResumeCheck = {
                 genericControl.invalidate()
@@ -389,5 +393,11 @@ internal class AndroidOperationRuntime(
     private fun schema(vararg fields: Pair<String, JsonObject>, required: List<String> = emptyList()) = buildJsonObject {
         put("type", "object"); put("properties", JsonObject(fields.toMap() + ("session_id" to stringSchema(128, 1)))); put("additionalProperties", false)
         put("required", JsonArray(required.map { JsonPrimitive(it) }))
+    }
+
+    companion object {
+        // Process-scoped ledger survives same-process MCP reconnects so reconnecting
+        // cannot bypass the per-goal initial_proof_renewal budget or UNKNOWN lock.
+        internal val sharedInitialProofRenewalLedger = InitialProofRenewalLedger()
     }
 }

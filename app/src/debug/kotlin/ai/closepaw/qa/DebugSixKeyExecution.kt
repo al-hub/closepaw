@@ -60,6 +60,12 @@ internal object DebugSixKeyExecution {
         val latestEngineCheckpoint: JsonObject? = null,
         val possibleDispatchKey: Int? = null,
         val knownUnconfirmedSubmissionKey: Int? = null,
+        val layoutSwitchAttempts: Int = 0,
+        val layoutSwitchConfirmed: Boolean = false,
+        val layoutSwitchElapsedMs: Long = 0L,
+        val recoveryAttempts: Int = 0,
+        val actualRecoveryElapsedMs: Long = 0L,
+        val sequenceElapsedMs: Long = 0L,
     )
 
     internal data class Outcome(
@@ -75,6 +81,11 @@ internal object DebugSixKeyExecution {
         val engineCheckpoints: List<JsonObject> = emptyList(),
         val recoveryElapsedMs: Long = 0L,
         val sequenceElapsedMs: Long = 0L,
+        val actualRecoveryElapsedMs: Long = 0L,
+        val recoveryClaimOffsetMs: Long? = null,
+        val layoutSwitchElapsedMs: Long = 0L,
+        val initialProofRenewals: Int = 0,
+        val sequenceTiming: DebugQaSequenceTimings = DebugQaSequenceTimings(),
     )
 
     internal data class LayoutSwitchPacket(
@@ -88,6 +99,7 @@ internal object DebugSixKeyExecution {
         val displayWindowCensus: DisplayWindowCensus? = null,
         val captureWindowChanges: JsonObject? = null,
         val cursorProofMismatch: KeyboardContextMismatch? = null,
+        val initialProofRenewals: Int = 0,
     )
 
     internal data class PhysicalCandidate(
@@ -386,20 +398,79 @@ internal object DebugSixKeyExecution {
         // cleared ONLY upon positive action confirmation. Shared cumulative 3-claim/15s
         // budget is NEVER reset.
         var currentActionInRecovery = false
+        var actualRecoveryElapsedMs = 0L
+        var recoveryClaimOffsetMs: Long? = null
+        var activeRecoveryEpisodeStartedAtMs: Long? = null
+        var layoutSwitchElapsedMs = 0L
+        var activeLayoutSwitchStartedAtMs: Long? = null
+        var initialProofRenewals = 0
+        var dispatchAndPostTotalMs = 0L
+        var finalReadCommitMs = 0L
+        var activeFinalReadStartedAtMs: Long? = null
+        var checkpointIoMs = 0L
         val evidence = mutableListOf<JsonObject>()
+        fun beginRecoveryEpisode(nowMs: Long = clockMs()) {
+            if (recoveryClaimOffsetMs == null) {
+                recoveryClaimOffsetMs = (nowMs - sequenceStartedAtMs).coerceAtLeast(0L)
+            }
+            if (activeRecoveryEpisodeStartedAtMs == null) {
+                activeRecoveryEpisodeStartedAtMs = nowMs
+            }
+        }
+        fun endRecoveryEpisode(nowMs: Long = clockMs()) {
+            activeRecoveryEpisodeStartedAtMs?.let { start ->
+                actualRecoveryElapsedMs += (nowMs - start).coerceAtLeast(0L)
+                activeRecoveryEpisodeStartedAtMs = null
+            }
+        }
+        fun currentActualRecoveryElapsedMs(nowMs: Long = clockMs()): Long =
+            actualRecoveryElapsedMs + (activeRecoveryEpisodeStartedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L)
+        fun closeLayoutSwitchTimer(nowMs: Long = clockMs()) {
+            activeLayoutSwitchStartedAtMs?.let { start ->
+                layoutSwitchElapsedMs += (nowMs - start).coerceAtLeast(0L)
+                activeLayoutSwitchStartedAtMs = null
+            }
+        }
+        fun currentLayoutSwitchElapsedMs(nowMs: Long = clockMs()): Long =
+            layoutSwitchElapsedMs + (activeLayoutSwitchStartedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L)
+        fun closeFinalReadTimer(nowMs: Long = clockMs()) {
+            activeFinalReadStartedAtMs?.let { start ->
+                finalReadCommitMs += (nowMs - start).coerceAtLeast(0L)
+                activeFinalReadStartedAtMs = null
+            }
+        }
+        fun currentSequenceTiming(): DebugQaSequenceTimings = DebugQaSequenceTimings(
+            observeTotalMs = observationMs.coerceAtLeast(0L),
+            dispatchAndPostTotalMs = dispatchAndPostTotalMs.coerceAtLeast(0L),
+            finalReadCommitMs = finalReadCommitMs.coerceAtLeast(0L),
+            checkpointIoMs = checkpointIoMs.coerceAtLeast(0L),
+        )
         fun progress() = Progress(
             verified, attempts, uncertain, stage, latestEngineCheckpoint,
             possibleDispatchKey, knownUnconfirmedSubmissionKey,
+            layoutSwitchAttempts, layoutSwitchConfirmed, currentLayoutSwitchElapsedMs(),
+            recoveryBudget.used, currentActualRecoveryElapsedMs(), totalRunElapsedMs(),
         )
-        fun fail(reason: String) = Outcome(
-            progress(), reason, evidence.toList(), observationMs,
-            extraReads, afterFailure, followUpEvidence,
-            initialLayoutCode, finalLayoutCode, layoutSwitchAttempts, layoutSwitchConfirmed,
-            recoveryBudget.used,
-            engineCheckpoints.toList(),
-            recoveryBudget.elapsedMs(),
-            totalRunElapsedMs(),
-        )
+        fun fail(reason: String): Outcome {
+            val nowMs = clockMs()
+            endRecoveryEpisode(nowMs)
+            closeLayoutSwitchTimer(nowMs)
+            closeFinalReadTimer(nowMs)
+            return Outcome(
+                progress(), reason, evidence.toList(), observationMs,
+                extraReads, afterFailure, followUpEvidence,
+                initialLayoutCode, finalLayoutCode, layoutSwitchAttempts, layoutSwitchConfirmed,
+                recoveryBudget.used,
+                engineCheckpoints.toList(),
+                recoveryBudget.elapsedMs(),
+                totalRunElapsedMs(),
+                actualRecoveryElapsedMs.coerceAtLeast(0L),
+                recoveryClaimOffsetMs,
+                layoutSwitchElapsedMs.coerceAtLeast(0L),
+                initialProofRenewals.coerceAtLeast(0),
+                currentSequenceTiming(),
+            )
+        }
         fun hasDispatchedMutation(): Boolean =
             attempts > 0 || verified > 0 || layoutSwitchAttempts > 0 ||
                 sequenceDispatchPending || layoutSwitchDispatchPending || uncertain
@@ -426,9 +497,14 @@ internal object DebugSixKeyExecution {
         }
         fun checkpointAt(next: String, reason: String): Boolean {
             stage = next
-            return durableCheckpoint?.invoke(progress(), reason) ?: run {
-                checkpoint(progress(), reason)
-                true
+            val cpStarted = clockMs()
+            return try {
+                durableCheckpoint?.invoke(progress(), reason) ?: run {
+                    checkpoint(progress(), reason)
+                    true
+                }
+            } finally {
+                checkpointIoMs += (clockMs() - cpStarted).coerceAtLeast(0L)
             }
         }
         fun recordRecoveryDecision(
@@ -527,7 +603,10 @@ internal object DebugSixKeyExecution {
                 visualSourceStage = visualSourceStage,
                 visualSourceCondition = visualSourceCondition,
             )
-            if (decision.allowed) currentActionInRecovery = true
+            if (decision.allowed) {
+                currentActionInRecovery = true
+                beginRecoveryEpisode()
+            }
             return decision.allowed
         }
         suspend fun captureFrameRecoverable(stageName: String): ControlFrame {
@@ -539,30 +618,37 @@ internal object DebugSixKeyExecution {
                 invalidateObservation()
                 return ControlFrame("", -1, "", emptyList(), reason = "six_key_sequence_deadline_exceeded")
             }
-            var frame = captureFrame()
-            while (frame.reason != null &&
-                DisplayObservationRecoveryPolicy.isRecoverableRecaptureReason(frame.reason) &&
-                !isDeadlineExpired()
-            ) {
-                val decision = recoveryBudget.claimDetailed(authorityActive = authorityActive())
-                recordRecoveryDecision(
-                    phase = "frame_recapture",
-                    refusalReason = frame.reason,
-                    decision = decision,
-                    actionAttempted = false,
-                    outcomeUnknown = false,
-                )
-                if (!decision.allowed) break
-                currentActionInRecovery = true
-                checkpointAt(stageName, "read_only_recapture_recovery")
-                invalidateObservation()
-                frame = captureFrame()
+            var openedEpisode = false
+            return try {
+                var frame = captureFrame()
+                while (frame.reason != null &&
+                    DisplayObservationRecoveryPolicy.isRecoverableRecaptureReason(frame.reason) &&
+                    !isDeadlineExpired()
+                ) {
+                    val decision = recoveryBudget.claimDetailed(authorityActive = authorityActive())
+                    recordRecoveryDecision(
+                        phase = "frame_recapture",
+                        refusalReason = frame.reason,
+                        decision = decision,
+                        actionAttempted = false,
+                        outcomeUnknown = false,
+                    )
+                    if (!decision.allowed) break
+                    currentActionInRecovery = true
+                    if (activeRecoveryEpisodeStartedAtMs == null) openedEpisode = true
+                    beginRecoveryEpisode()
+                    checkpointAt(stageName, "read_only_recapture_recovery")
+                    invalidateObservation()
+                    frame = captureFrame()
+                }
+                if (!authorityActive()) {
+                    invalidateObservation()
+                    return ControlFrame("", -1, "", emptyList(), reason = "control_authority_revoked")
+                }
+                frame
+            } finally {
+                if (openedEpisode) endRecoveryEpisode()
             }
-            if (!authorityActive()) {
-                invalidateObservation()
-                return ControlFrame("", -1, "", emptyList(), reason = "control_authority_revoked")
-            }
-            return frame
         }
         // Bounded passive read-only postcondition re-observation: never replays any touch/action
         // and never consumes pre-dispatch recovery budget; bound to original session/authority
@@ -712,11 +798,14 @@ internal object DebugSixKeyExecution {
                         return@withTimeoutOrNull fail("pre_dispatch_checkpoint_write_failed")
                     }
                     layoutSwitchDispatchPending = true
+                    endRecoveryEpisode()
+                    if (activeLayoutSwitchStartedAtMs == null) activeLayoutSwitchStartedAtMs = clockMs()
                     val switched = if (switchToKoreanLayoutWithRecovery != null) {
                         switchToKoreanLayoutWithRecovery(before, switchCandidate, nonceGenerator(), currentActionInRecovery)
                     } else {
                         switchToKoreanLayout(before, switchCandidate, nonceGenerator())
                     }
+                    initialProofRenewals += switched.initialProofRenewals.coerceAtLeast(0)
                     if (!switched.attempted && !switched.unknown) {
                         layoutSwitchDispatchPending = false
                         uncertain = priorUncertain
@@ -825,6 +914,7 @@ internal object DebugSixKeyExecution {
                 // Layout switch action positively confirmed: clear per-action recovery flag while
                 // preserving the cumulative shared 3-claim/15s recovery budget intact.
                 currentActionInRecovery = false
+                closeLayoutSwitchTimer()
                 recordLayoutEvidence(switchCandidate.route.code)
                 before = afterSwitch
                 checkpointAt("key_1_preflight", "korean_layout_ready")
@@ -1135,11 +1225,17 @@ internal object DebugSixKeyExecution {
                 visualId = visualId,
                 steps = proofSteps.toList(),
             )
+            // Pre-dispatch recovery re-observation and re-certification are complete; close any
+            // open recovery episode before normal key-sequence dispatch begins.
+            endRecoveryEpisode()
             // Note: key_1_preflight -> sequence entry; per-key mandatory pre-dispatch durable
             // write-ahead boundary runs immediately before each key's native dispatch.
             checkpointAt("key_1_preflight", "guarded_visual_key_sequence")
             sequenceDispatchPending = true
+            val dispatchStarted = clockMs()
+            var lastObservedRecoveryAttempts = recoveryBudget.used
             val onEngineCheckpoint: (JsonObject) -> Boolean = { raw ->
+                val cpNow = clockMs()
                 val safe = DebugQaEngineCheckpointPolicy.sanitize(raw)
                 latestEngineCheckpoint = safe
                 if (engineCheckpoints.size < 16) engineCheckpoints += safe else engineCheckpoints[15] = safe
@@ -1151,6 +1247,33 @@ internal object DebugSixKeyExecution {
                 val stepState = safe["pending_step_state"]?.jsonPrimitive?.contentOrNull
                 val stepUnknown = safe["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true
                 val knownSubmitted = safe["known_submitted"]?.jsonPrimitive?.booleanOrNull == true
+                val checkpointRecoveryAttempts = safe["recovery_attempts"]?.jsonPrimitive?.intOrNull ?: recoveryBudget.used
+                val isRecoveryEvent = eventName != null &&
+                    (eventName.endsWith("_recovery") || eventName.endsWith("_recovery_claimed"))
+                when {
+                    isRecoveryEvent || (checkpointRecoveryAttempts > lastObservedRecoveryAttempts &&
+                        stepState == PendingKeyStepState.NOT_DISPATCHED.code) -> {
+                        beginRecoveryEpisode(cpNow)
+                    }
+                    eventName == "pre_dispatch_boundary" ||
+                        stepState == PendingKeyStepState.CONFIRMED.code ||
+                        stepState == PendingKeyStepState.FINAL_READ.code -> {
+                        if (activeRecoveryEpisodeStartedAtMs == null &&
+                            checkpointRecoveryAttempts > lastObservedRecoveryAttempts &&
+                            confirmedNow == 0
+                        ) {
+                            if (recoveryClaimOffsetMs == null) {
+                                recoveryClaimOffsetMs = (dispatchStarted - sequenceStartedAtMs).coerceAtLeast(0L)
+                            }
+                            actualRecoveryElapsedMs += (cpNow - dispatchStarted).coerceAtLeast(0L)
+                        } else {
+                            endRecoveryEpisode(cpNow)
+                        }
+                    }
+                }
+                if (checkpointRecoveryAttempts > lastObservedRecoveryAttempts) {
+                    lastObservedRecoveryAttempts = checkpointRecoveryAttempts
+                }
                 val prevStage = stage
                 val prevUncertain = uncertain
                 verified = confirmedNow
@@ -1189,9 +1312,14 @@ internal object DebugSixKeyExecution {
                         else keyIdx?.let { "key_${it}_confirmed" } ?: stage
                     else -> stage
                 }
-                val persisted = durableCheckpoint?.invoke(progress(), "engine_key_checkpoint") ?: run {
-                    checkpoint(progress(), "engine_key_checkpoint")
-                    true
+                val ioStarted = clockMs()
+                val persisted = try {
+                    durableCheckpoint?.invoke(progress(), "engine_key_checkpoint") ?: run {
+                        checkpoint(progress(), "engine_key_checkpoint")
+                        true
+                    }
+                } finally {
+                    checkpointIoMs += (clockMs() - ioStarted).coerceAtLeast(0L)
                 }
                 if (!persisted && eventName == "pre_dispatch_boundary") {
                     // Fail closed before OS submission: revert write-ahead possible-dispatch state.
@@ -1214,10 +1342,27 @@ internal object DebugSixKeyExecution {
                 put("reuse_key_map", false)
                 put("steps", steps)
             }
-            val sequenceResult = if (dispatchSequenceWithCheckpoint != null) {
-                dispatchSequenceWithCheckpoint(payload, autonomousProof, currentActionInRecovery, onEngineCheckpoint)
-            } else {
-                dispatchSequence(payload, autonomousProof)
+            val sequenceResult = try {
+                if (dispatchSequenceWithCheckpoint != null) {
+                    dispatchSequenceWithCheckpoint(payload, autonomousProof, currentActionInRecovery, onEngineCheckpoint)
+                } else {
+                    dispatchSequence(payload, autonomousProof)
+                }
+            } finally {
+                val afterDispatch = clockMs()
+                dispatchAndPostTotalMs += (afterDispatch - dispatchStarted).coerceAtLeast(0L)
+                endRecoveryEpisode(afterDispatch)
+            }
+
+            initialProofRenewals += (sequenceResult.data["initial_proof_renewals"]?.jsonPrimitive?.intOrNull ?: 0)
+                .coerceAtLeast(0)
+            if (recoveryClaimOffsetMs == null && recoveryBudget.isEpisodeStarted()) {
+                val firstInnerRunElapsed = (sequenceResult.data["inner_recovery_decisions"] as? JsonArray)
+                    ?.mapNotNull { it as? JsonObject }
+                    ?.firstOrNull { it["allowed"]?.jsonPrimitive?.booleanOrNull == true }
+                    ?.get("run_elapsed_ms")?.jsonPrimitive?.longOrNull
+                    ?.takeIf { it >= 0L }
+                recoveryClaimOffsetMs = firstInnerRunElapsed ?: (dispatchStarted - sequenceStartedAtMs).coerceAtLeast(0L)
             }
 
             val attempted = sequenceResult.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true
@@ -1265,6 +1410,9 @@ internal object DebugSixKeyExecution {
                 put("confirmed_image_fallback_spaces", fallbackSpaces)
                 put("read_only_recovery_attempts", recoveryBudget.used)
                 put("recovery_budget_elapsed_ms", recoveryBudget.elapsedMs())
+                put("actual_recovery_elapsed_ms", currentActualRecoveryElapsedMs())
+                recoveryClaimOffsetMs?.let { put("recovery_claim_offset_ms", it) }
+                put("initial_proof_renewals", initialProofRenewals)
                 put("recovery_episode_started", recoveryBudget.isEpisodeStarted())
                 put("run_elapsed_ms", totalRunElapsedMs())
                 pendingStepState?.let { put("pending_step_state", safeCode(it)) }
@@ -1451,6 +1599,7 @@ internal object DebugSixKeyExecution {
 
         stage = "six_key_final"
         if (isDeadlineExpired()) return@withTimeoutOrNull failDeadline("six_key_final", afterDispatch = true)
+        activeFinalReadStartedAtMs = clockMs()
         val final = capturePostconditionReadOnly()
         if (!authorityActive()) return@withTimeoutOrNull revokeAndFail(markUncertain = attempts > 0)
         if (final.reason == "six_key_sequence_deadline_exceeded" || isDeadlineExpired()) {
@@ -1474,6 +1623,10 @@ internal object DebugSixKeyExecution {
         }
         // Linearization point: commit PASS only if exact active session token & authority hold atomically.
         if (!commitPass()) return@withTimeoutOrNull revokeAndFail(markUncertain = attempts > 0)
+        val completedAtMs = clockMs()
+        closeFinalReadTimer(completedAtMs)
+        endRecoveryEpisode(completedAtMs)
+        closeLayoutSwitchTimer(completedAtMs)
         Outcome(
             progress(), null, evidence.toList(), observationMs, extraReads, afterFailure, followUpEvidence,
             initialLayoutCode, finalLayoutCode, layoutSwitchAttempts, layoutSwitchConfirmed,
@@ -1481,6 +1634,11 @@ internal object DebugSixKeyExecution {
             engineCheckpoints.toList(),
             recoveryBudget.elapsedMs(),
             totalRunElapsedMs(),
+            actualRecoveryElapsedMs.coerceAtLeast(0L),
+            recoveryClaimOffsetMs,
+            layoutSwitchElapsedMs.coerceAtLeast(0L),
+            initialProofRenewals.coerceAtLeast(0),
+            currentSequenceTiming(),
         )
         } ?: failDeadline(
             phase = stage,
@@ -1572,6 +1730,7 @@ internal object DebugSixKeyExecution {
             first = first,
             allowed = allowed,
             checkpoint = { progress, reason -> checkpoint(progress, reason) },
+            clockMs = { SystemClock.elapsedRealtime() },
             durableCheckpoint = checkpoint,
             switchToKoreanLayoutWithRecovery = { beforeFrame, candidate, nonce, switchInRecovery ->
                 val ime = beforeFrame.keyboard
@@ -1699,6 +1858,8 @@ internal object DebugSixKeyExecution {
                                             ?: port.debugCaptureWindowChangeEvidence()
                                     },
                                     cursorProofMismatch = if (res.success) null else port.visualKeyboardContextMismatch(),
+                                    initialProofRenewals = (res.data["initial_proof_renewals"]?.jsonPrimitive?.intOrNull ?: 0)
+                                        .coerceAtLeast(0),
                                 )
                             }
                         }
@@ -1742,6 +1903,8 @@ internal object DebugSixKeyExecution {
                                 attempted = res.data["action_attempted"]?.jsonPrimitive?.booleanOrNull == true,
                                 unknown = res.data["outcome_unknown"]?.jsonPrimitive?.booleanOrNull == true,
                                 reason = res.data["reason_code"]?.jsonPrimitive?.contentOrNull,
+                                initialProofRenewals = (res.data["initial_proof_renewals"]?.jsonPrimitive?.intOrNull ?: 0)
+                                    .coerceAtLeast(0),
                             )
                         }
                     }

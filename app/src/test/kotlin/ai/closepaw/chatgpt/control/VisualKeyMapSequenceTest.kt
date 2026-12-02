@@ -767,7 +767,10 @@ class VisualKeyMapSequenceTest {
         val f = Fixture().apply { initialProofAgeMs = 12_000L }
         val result = f.run("가 나 ")
         assertTrue(result.summary, result.success)
-        assertEquals(JsonPrimitive(1), result.data["pre_touch_retries"])
+        assertEquals(JsonPrimitive(0), result.data["pre_touch_retries"])
+        assertEquals(JsonPrimitive(0), result.data["recovery_budget_total"])
+        assertEquals(JsonPrimitive(1), result.data["initial_proof_renewals"])
+        assertEquals(JsonPrimitive(1), result.data["initial_proof_renewal_budget_used"])
         assertEquals(6, f.touched.size)
         assertEquals("가 나 ", f.currentEditor().text)
     }
@@ -779,7 +782,10 @@ class VisualKeyMapSequenceTest {
         }
         val result = f.run("가 나 ")
         assertTrue(result.summary, result.success)
-        assertEquals(JsonPrimitive(1), result.data["pre_touch_retries"])
+        assertEquals(JsonPrimitive(0), result.data["pre_touch_retries"])
+        assertEquals(JsonPrimitive(0), result.data["recovery_budget_total"])
+        assertEquals(JsonPrimitive(1), result.data["initial_proof_renewals"])
+        assertEquals(JsonPrimitive(1), result.data["initial_proof_renewal_budget_used"])
         assertEquals(listOf("ㄱ", "ㅏ", "Space", "ㄴ", "ㅏ", "Space"), f.touched)
         assertEquals("가 나 ", f.currentEditor().text)
         assertEquals(4, f.currentEditor().selectionEnd)

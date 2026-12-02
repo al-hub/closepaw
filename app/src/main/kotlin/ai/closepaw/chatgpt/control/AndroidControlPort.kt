@@ -83,6 +83,14 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
     }
     private var activityService: AgentService? = null
     private var actionChangeVersion = 0L
+    private data class PerformAuthorityAnchor(
+        val service: AgentService,
+        val session: ControlSession,
+        val epoch: Long,
+        val requireActive: Boolean,
+        val imageConsentEpoch: Long,
+    )
+    @Volatile private var lastPerformAuthorityAnchor: PerformAuthorityAnchor? = null
     override suspend fun activity(active: Boolean) {
         withContext(Dispatchers.Main) {
             if (active) {
@@ -119,14 +127,40 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
 
     override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame {
         val service = AgentService.instance ?: return capture()
+        val anchor = lastPerformAuthorityAnchor
+        val anchorService = anchor?.service ?: service
+        val anchorSession = anchor?.session ?: sessionFor(service)
+        val anchorEpoch = anchor?.epoch ?: anchorSession.epoch
+        val requireActive = anchor?.requireActive ?: (anchorSession.state == ControlSession.State.ACTIVE)
+        val anchorImageConsent = anchor?.imageConsentEpoch
+            ?: ai.closepaw.security.ImageRevocationAuthority.currentEpoch
+        val authorityActive: () -> Boolean = {
+            val liveService = AgentService.instance
+            val liveSession = liveService?.let(::sessionFor)
+            allowed() &&
+                liveService === anchorService &&
+                liveSession === anchorSession &&
+                liveSession.epoch == anchorEpoch &&
+                (!requireActive || liveSession.state == ControlSession.State.ACTIVE) &&
+                ai.closepaw.security.ImageRevocationAuthority.currentEpoch == anchorImageConsent
+        }
         val reuseKeyMap = currentCoroutineContext()[KeyboardWindowTrace]?.reuseKeyMap == true
         val read: suspend () -> ControlFrame = if (reuseKeyMap) ::captureKeyboardSequenceFrame else ::capture
-        return ControlPostObserver({ SystemClock.elapsedRealtime() }, service.remoteControlChanges::version,
-            service.remoteControlChanges::awaitAfter, read).observe(frame, input, actionChangeVersion).also {
+        return try {
+            ControlPostObserver(
+                now = { SystemClock.elapsedRealtime() },
+                version = service.remoteControlChanges::version,
+                awaitChange = service.remoteControlChanges::awaitAfter,
+                capture = read,
+                authorityActive = authorityActive,
+            ).observe(frame, input, actionChangeVersion).also {
                 val timing = currentCoroutineContext()[ControlTiming]
                 timing?.mark(ControlTiming.Event.GUARDED_SNAPSHOT_AVAILABLE, id = timing.nextId(),
                     step = currentCoroutineContext()[ControlTrace]?.step ?: 0)
             }
+        } finally {
+            lastPerformAuthorityAnchor = null
+        }
     }
     private fun controlledWindows(service: AgentService, foreground: Int, pkg: String,
         windows: List<AccessibilityWindowInfo>): NativeControlWindows {
@@ -232,7 +266,19 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
         localAuthority == null && service.getActiveSession()?.state?.value in setOf(SessionState.Running, SessionState.TakeoverPending) -> "local_agent_busy"
         else -> null
     }
-    private fun denied(code: String, diagnostics: JsonObject? = null) = ControlFrame("", -1, "", emptyList(), reason = code, windowDiagnostics = diagnostics)
+    private fun denied(
+        code: String,
+        diagnostics: JsonObject? = null,
+        secureWindowChangedSubreason: SecureWindowChangedSubreason? = null,
+    ) = ControlFrame(
+        "",
+        -1,
+        "",
+        emptyList(),
+        reason = code,
+        windowDiagnostics = diagnostics,
+        secureWindowChangedSubreason = secureWindowChangedSubreason,
+    )
     private fun platform(service: AgentService) = AccessibilityPlatform(service, SessionConfig(),
         isPackageBlocked = { classifier.classify(it) == AppTier.BLOCKED })
 
@@ -323,7 +369,11 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
         val started = SystemClock.elapsedRealtime()
         secureWindow(service)?.let {
             if (!localImeDiagnostic) ControlDiagnostics.record("capture_probe", it, SystemClock.elapsedRealtime() - started)
-            return denied(it, windowDiagnostics)
+            return denied(
+                it,
+                windowDiagnostics,
+                if (it == "secure_window_changed") lastSecureWindowChangedSubreason else null,
+            )
         }
         feedback("접근성 정보 읽는 중")
         val probedAt = SystemClock.elapsedRealtime()
@@ -949,10 +999,12 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
             sourceImeWindowId=if(plan!=null) keyboard?.windowId ?: -1 else -1,displayGeneration=if(plan!=null) displayGeneration else -1,editorPrivacyGeneration=admittedEditorGeneration)
     }
 
+    @Volatile private var lastSecureWindowChangedSubreason: SecureWindowChangedSubreason? = null
     private suspend fun secureWindow(service: AgentService): String? = controlSpan("security_probe") { secureWindowChecked(service) }
     private suspend fun secureWindowChecked(service: AgentService): String? {
         certifiedWindows = null
         windowDiagnostics = null
+        lastSecureWindowChangedSubreason = null
         if (Build.VERSION.SDK_INT < 34) return "secure_window_probe_requires_android14"
         val selected = withContext(Dispatchers.Main) {
             reason(service)?.let { return@withContext null }
@@ -1006,6 +1058,9 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                         }
                         override fun onFailure(errorCode: Int) {
                             mark(ControlTiming.Event.PROBE_CALLBACK_FAILED)
+                            if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW) {
+                                lastSecureWindowChangedSubreason = SecureWindowChangedSubreason.INVALID_WINDOW
+                            }
                             if (continuation.isActive) continuation.resume(when (errorCode) {
                                 AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "secure_window"
                                 AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "secure_window_changed"
@@ -1037,7 +1092,14 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                 return@withContext block(denied("diagnostic_scene_changed"), emptyList())
             val certified = certifiedWindows
             if (certified == null || certified.signature != selected.signature || certified.selection != selected.selection)
-                return@withContext block(denied("secure_window_changed", selected.diagnostics), emptyList())
+                return@withContext block(
+                    denied(
+                        "secure_window_changed",
+                        selected.diagnostics,
+                        SecureWindowChangedSubreason.WINDOW_SIGNATURE_MISMATCH,
+                    ),
+                    emptyList(),
+                )
             val window = windows.single { it.id == selected.selection.target }
             val configuration = runtime?.snapshot()
             val revision = configuration?.revision ?: 0
@@ -1331,7 +1393,17 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
         }
         return operationHash(geometry.toString())
     }
-    private suspend fun tap(service: AgentService, frame: ControlFrame, targetBounds: Rect, targetWindowId: Int = frame.windowId, endBounds: Rect? = null, durationMs: Long = 50, requireWholePatch: Boolean = false, finalGuard: () -> String? = { null }): ControlEffect {
+    private suspend fun tap(
+        service: AgentService,
+        frame: ControlFrame,
+        targetBounds: Rect,
+        targetWindowId: Int = frame.windowId,
+        endBounds: Rect? = null,
+        durationMs: Long = 50,
+        requireWholePatch: Boolean = false,
+        proof: VisualTargetProof? = null,
+        finalGuard: () -> String? = { null },
+    ): ControlEffect {
         // Reacquire windows immediately before dispatch, while still on Main. No suspension between
         // these checks and dispatchGesture; the gesture has no caller-controlled coordinates.
         val expectedEpoch = sessionFor(service).epoch
@@ -1381,6 +1453,8 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
             val eventEpoch = expectedEpoch
             val timing = currentCoroutineContext()[ControlTiming]
             val dispatchBoundaryRefusal = GestureDispatchGate.resolveBoundaryRefusal(currentCoroutineContext())
+            val tapImageConsentEpoch = lastPerformAuthorityAnchor?.imageConsentEpoch
+                ?: ai.closepaw.security.ImageRevocationAuthority.currentEpoch
             val gestureId = timing?.nextId() ?: 0
             val step = currentCoroutineContext()[ControlTrace]?.step ?: 0
             return suspendCancellableCoroutine { continuation ->
@@ -1397,6 +1471,14 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                         reason(service) ?: mutationBlock(frame.packageName)
                             ?: if (!packageAllowed(frame.packageName, operation = "interact")) "runtime_interaction_not_allowed" else null
                     },
+                    proof = proof,
+                    preDispatchRefusal = if (proof != null) {
+                        {
+                            if (ai.closepaw.security.ImageRevocationAuthority.currentEpoch != tapImageConsentEpoch) {
+                                "screen_share_revoked"
+                            } else null
+                        }
+                    } else null,
                     onRefused = { refusal ->
                         if (continuation.isActive) continuation.resume(ControlEffect(false, false, refusal))
                     },
@@ -1425,7 +1507,15 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
     }
     override suspend fun perform(frame: ControlFrame, input: JsonObject, node: ControlNode?): ControlEffect {
         val service = AgentService.instance ?: return ControlEffect(false, false, "accessibility_permission_missing")
-        val admittedEpoch = sessionFor(service).epoch
+        val anchorSession = sessionFor(service)
+        val admittedEpoch = anchorSession.epoch
+        lastPerformAuthorityAnchor = PerformAuthorityAnchor(
+            service = service,
+            session = anchorSession,
+            epoch = admittedEpoch,
+            requireActive = anchorSession.state == ControlSession.State.ACTIVE,
+            imageConsentEpoch = ai.closepaw.security.ImageRevocationAuthority.currentEpoch,
+        )
         secureWindow(service)?.let { return ControlEffect(false, false, it) }
         val action = input.getValue("action").jsonPrimitive.content
         if (action in setOf("input", "terminal_input", "terminal_submit", "focus", "key", "visual_tap", "visual_long_press", "visual_drag", "visual_scroll", "visual_key")) {
@@ -1673,7 +1763,9 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                     ControlDiagnostics.record("keyboard_touch_geometry", if (selection.reused) "reused" else "computed")
                     visualKeyRect = Rect(patch.left, patch.top, patch.right, patch.bottom)
                 } else return@withTree tap(service, fresh, checkNotNull(start), endBounds = end,
-                    durationMs = if (action == "visual_long_press") 650 else if (end != null) 450 else 50) {
+                    durationMs = if (action == "visual_long_press") 650 else if (end != null) 450 else 50,
+                    proof = proof) {
+                        VisualActionPolicy.preGestureProofTtlRefusal(proof, System.currentTimeMillis())?.let { return@tap it }
                         if (!proof.sourceDisclosureAllowed()) "visual_source_revoked_or_expired"
                         else if (proof.scope=="display" && proof.displayGeneration!=service.remoteDisplayChanges.version()) "display_window_changed_since_observation"
                         else if(!editorGenerationMatches(proof,service)) "visual_editor_privacy_changed" else editorImageRefusal(service,frame.packageName)
@@ -1762,11 +1854,16 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                 } else rect
                 var preGestureSourceFailure: VisualSourceFailure? = null
                 val dispatchBoundaryRefusal = GestureDispatchGate.resolveBoundaryRefusal(currentCoroutineContext())
-                val effect = tap(service, fresh, tapRect, fresh.keyboard.windowId, requireWholePatch = action == "visual_key") {
+                val effect = tap(
+                    service, fresh, tapRect, fresh.keyboard.windowId,
+                    requireWholePatch = action == "visual_key",
+                    proof = if (action == "visual_key") frame.visual else null,
+                ) {
                     dispatchBoundaryRefusal?.invoke()?.let { return@tap it }
                     if (action == "visual_key" && service.remoteControlCovers(tapRect))
                         return@tap "control_button_covers_target"
                     if (action == "visual_key") {
+                        VisualActionPolicy.preGestureProofTtlRefusal(frame.visual, System.currentTimeMillis())?.let { return@tap it }
                         preGestureSourceFailure = frame.visual?.sourceFailure(VisualSourceStage.PRE_GESTURE)
                         if (frame.visual == null || preGestureSourceFailure != null) return@tap VISUAL_SOURCE_REFUSED
                     }
