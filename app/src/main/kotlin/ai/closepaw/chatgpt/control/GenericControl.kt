@@ -1138,7 +1138,7 @@ internal class GenericControl(
             val activeGoalScope = goalScopeKey
             if (unknown || pendingStepState == PendingKeyStepState.DISPATCHED_UNCONFIRMED) {
                 initialProofRenewalLedger.markUnknown(activeGoalScope, goalScopeAliasKey, anonymousEditorScope)
-            } else if (activeGoalScope != null && confirmed > 0) {
+            } else if (reuseMaps && activeGoalScope != null && confirmed > 0) {
                 initialProofRenewalLedger.recordConfirmedProgress(activeGoalScope, confirmed)
             }
             if (activeGoalScope != null) {
@@ -1200,7 +1200,7 @@ internal class GenericControl(
             initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(scope)
         }
         val initialAnonScope = anonymousEditorScope
-        if (goalScopeKey == null && initialAnonScope != null &&
+        if (reuseMaps && goalScopeKey == null && initialAnonScope != null &&
             initialProofRenewalLedger.isScopeUnknownLocked(null, null, initialAnonScope)) {
             initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
             return stop("keyboard_goal_unknown_locked")
@@ -1421,7 +1421,7 @@ internal class GenericControl(
             ?: InitialProofRenewalLedger.resolveAnonymousEditorScope(original.verificationFrame).also {
                 anonymousEditorScope = it
             }
-        if (initialProofRenewalLedger.isScopeUnknownLocked(resolvedGoalScope, resolvedAliasScope, activeAnonScope)) {
+        if (reuseMaps && initialProofRenewalLedger.isScopeUnknownLocked(resolvedGoalScope, resolvedAliasScope, activeAnonScope)) {
             initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
             return stop("keyboard_goal_unknown_locked")
         }
@@ -1570,16 +1570,19 @@ internal class GenericControl(
                 }
             }
         }
-        // Reserve a ledger slot ONLY after all request, layout, candidate, crop, and autonomous proof
-        // validations pass so invalid requests can never exhaust the 64-goal tracking cap.
-        resolvedGoalScope?.let { scope ->
-            if (initialProofRenewalLedger.isScopeUnknownLocked(scope, resolvedAliasScope, activeAnonScope)) {
-                initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
-                return stop("keyboard_goal_unknown_locked")
-            }
-            if (!initialProofRenewalLedger.reserveOrReject(scope, resolvedAliasScope, activeAnonScope)) {
-                initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.LEDGER_CAPACITY_EXHAUSTED.code
-                return stop("initial_proof_renewal_budget_exhausted")
+        // Reserve a ledger slot ONLY for reuse_key_map sequences after all request, layout,
+        // candidate, crop, and autonomous proof validations pass so invalid requests and
+        // externally confirmed non-reuse sequences never exhaust the 64-goal tracking cap.
+        if (reuseMaps) {
+            resolvedGoalScope?.let { scope ->
+                if (initialProofRenewalLedger.isScopeUnknownLocked(scope, resolvedAliasScope, activeAnonScope)) {
+                    initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
+                    return stop("keyboard_goal_unknown_locked")
+                }
+                if (!initialProofRenewalLedger.reserveOrReject(scope, resolvedAliasScope, activeAnonScope)) {
+                    initialProofRenewalBudgetReason = InitialProofRenewalDenialReason.LEDGER_CAPACITY_EXHAUSTED.code
+                    return stop("initial_proof_renewal_budget_exhausted")
+                }
             }
         }
         if (submitted == null) {
@@ -2138,7 +2141,7 @@ internal class GenericControl(
         publish(finalFrame)
         checkpoint(finalFrame)
         goalScopeKey?.let { scope ->
-            if (confirmed > 0) initialProofRenewalLedger.recordConfirmedProgress(scope, confirmed)
+            if (reuseMaps && confirmed > 0) initialProofRenewalLedger.recordConfirmedProgress(scope, confirmed)
             initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(scope)
         }
         return OperationResult(summary = "Exact bounded visual keyboard sequence confirmed.",

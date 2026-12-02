@@ -144,8 +144,9 @@ class OptionBInitialProofAndDiagnosticsTest {
             if (nextVisualFails != null) return null
             val gen = displayGeneration
             val forceChange = forceSourceFailureOnInitial.also { forceSourceFailureOnInitial = false }
+            val capturedConsentEpoch = ImageRevocationAuthority.currentEpoch
             val gate = VisualSourceGate(
-                consentValid = { true },
+                consentValid = { ImageRevocationAuthority.isConsentStillValid(capturedConsentEpoch) },
                 displayValid = { !forceChange },
                 sourceValid = { true },
                 sessionValid = { active.state == ControlSession.State.ACTIVE },
@@ -616,6 +617,7 @@ class OptionBInitialProofAndDiagnosticsTest {
                 put("observation_id", obsId)
                 put("visual_id", visId)
                 put("visual_target_confirmed", true)
+                put("reuse_key_map", true)
                 put("steps", steps)
             })
             assertFalse("editor $i invalid request must fail", invalidRes.success)
@@ -860,6 +862,150 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertEquals(JsonPrimitive(1), ok65.data["initial_proof_renewals"])
         assertEquals(1, sharedLedger.trackedGoalCount())
         assertEquals(3, h65.touched.size)
+    }
+
+    // === Non-reuse (reuse_key_map=false) UNKNOWN still locks reuse_key_map=true renewals AND preserves
+    //     replay/nonempty/10s-TTL/consent-revocation invariants while allowing a freshly confirmed empty-editor sequence ===
+    @Test fun p1a_18_nonReuseUnknownLocksReuseRenewalsWhileAllowingFreshExternalNonReuseSequence() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h1 = Harness(ledger = sharedLedger).apply { forceUnknownOnPerform = true }
+            val (obs1, vis1, steps1) = h1.observeSequence("가 ")
+            val nonReuseUnknown = h1.control.visualKeySequence(buildJsonObject {
+                put("session_id", h1.active.id)
+                put("observation_id", obs1)
+                put("visual_id", vis1)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", steps1)
+            })
+            assertFalse(nonReuseUnknown.success)
+            assertEquals(true, nonReuseUnknown.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(1, h1.touched.size)
+
+            // 1) Replay of the exact same (obs1, vis1, steps1) right after UNKNOWN -> MUST fail with 0 OS dispatch!
+            h1.forceUnknownOnPerform = false
+            val replayedSameObs = h1.control.visualKeySequence(buildJsonObject {
+                put("session_id", h1.active.id)
+                put("observation_id", obs1)
+                put("visual_id", vis1)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", steps1)
+            })
+            assertFalse(replayedSameObs.success)
+            assertEquals("observation_required", replayedSameObs.summary)
+            assertEquals(false, replayedSameObs.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(1, h1.touched.size)
+
+            // 2) Non-empty editor residual text ("ㄱ", caret 1..1) after UNKNOWN -> BOTH expected_prefix=null
+            //    and expected_prefix="ㄱ" MUST fail closed with 0 OS dispatch on reuse_key_map=false!
+            val hNonEmpty = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(text = "ㄱ", selectionStart = 1, selectionEnd = 1)
+            }
+            val (obsNonEmpty1, visNonEmpty1, stepsNonEmpty1) = hNonEmpty.observeSequence("가 ")
+            val blockedNoPrefix = hNonEmpty.control.visualKeySequence(buildJsonObject {
+                put("session_id", hNonEmpty.active.id)
+                put("observation_id", obsNonEmpty1)
+                put("visual_id", visNonEmpty1)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", stepsNonEmpty1)
+            })
+            assertFalse(blockedNoPrefix.success)
+            assertEquals("keyboard_empty_editor_required", blockedNoPrefix.summary)
+            assertEquals(false, blockedNoPrefix.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hNonEmpty.touched.isEmpty())
+
+            val (obsNonEmpty2, visNonEmpty2, stepsNonEmpty2) = hNonEmpty.observeSequence("가 ")
+            val blockedWithPrefix = hNonEmpty.control.visualKeySequence(buildJsonObject {
+                put("session_id", hNonEmpty.active.id)
+                put("observation_id", obsNonEmpty2)
+                put("visual_id", visNonEmpty2)
+                put("visual_target_confirmed", true)
+                put("expected_prefix", "ㄱ")
+                put("text", "가 ")
+                put("steps", stepsNonEmpty2)
+            })
+            assertFalse(blockedWithPrefix.success)
+            assertEquals("keyboard_sequence_prefix_unverified", blockedWithPrefix.summary)
+            assertEquals(false, blockedWithPrefix.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hNonEmpty.touched.isEmpty())
+
+            // 3) 10s TTL expiry on empty editor (reuse_key_map=false) -> keyboard_visual_proof_unavailable, 0 renewal, 0 dispatch!
+            val hExpired = Harness(ledger = sharedLedger)
+            val (obsExp, visExp, stepsExp) = hExpired.observeSequence("가 ")
+            val capturesBeforeExp = hExpired.visualCaptures
+            hExpired.nowMs += 12_000L
+            val blockedExpiredNonReuse = hExpired.control.visualKeySequence(buildJsonObject {
+                put("session_id", hExpired.active.id)
+                put("observation_id", obsExp)
+                put("visual_id", visExp)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", stepsExp)
+            })
+            assertFalse(blockedExpiredNonReuse.success)
+            assertEquals("keyboard_visual_proof_unavailable", blockedExpiredNonReuse.summary)
+            assertEquals(JsonPrimitive(0), blockedExpiredNonReuse.data["initial_proof_renewals"])
+            assertEquals(false, blockedExpiredNonReuse.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertEquals(capturesBeforeExp, hExpired.visualCaptures)
+            assertTrue(hExpired.touched.isEmpty())
+
+            // 4) Image consent revocation on empty editor (reuse_key_map=false) -> refused with 0 OS dispatch!
+            val hRevoked = Harness(ledger = sharedLedger)
+            val (obsRev, visRev, stepsRev) = hRevoked.observeSequence("가 ")
+            ImageRevocationAuthority.revokeConsent()
+            val blockedRevokedNonReuse = hRevoked.control.visualKeySequence(buildJsonObject {
+                put("session_id", hRevoked.active.id)
+                put("observation_id", obsRev)
+                put("visual_id", visRev)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", stepsRev)
+            })
+            assertFalse(blockedRevokedNonReuse.success)
+            assertEquals("keyboard_visual_proof_unavailable", blockedRevokedNonReuse.summary)
+            assertEquals(false, blockedRevokedNonReuse.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(hRevoked.touched.isEmpty())
+            ImageRevocationAuthority.grantConsent()
+
+            // 5a) Subsequent reuse_key_map=true request (expired OR fresh) MUST stay locked with 0 renewal, 0 dispatch!
+            val hReuse = Harness(ledger = sharedLedger)
+            val (obs2, vis2, steps2) = hReuse.observeSequence("가 ")
+            val capturesBefore2 = hReuse.visualCaptures
+            hReuse.nowMs += 12_000L
+            val blockedReuseExpired = hReuse.runSequence("가 ", null, obs2, vis2, steps2)
+            assertFalse(blockedReuseExpired.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedReuseExpired.summary)
+            assertEquals("unknown_outcome_locked", blockedReuseExpired.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(capturesBefore2, hReuse.visualCaptures)
+            assertTrue(hReuse.touched.isEmpty())
+
+            val (obs3, vis3, steps3) = hReuse.observeSequence("가 ")
+            val blockedReuseFresh = hReuse.runSequence("가 ", null, obs3, vis3, steps3)
+            assertFalse(blockedReuseFresh.success)
+            assertEquals("keyboard_goal_unknown_locked", blockedReuseFresh.summary)
+            assertTrue(hReuse.touched.isEmpty())
+
+            // 5b) Freshly re-observed, externally confirmed empty-editor non-reuse (reuse_key_map=false) sequence succeeds!
+            val hNonReuse = Harness(ledger = sharedLedger)
+            val (obs4, vis4, steps4) = hNonReuse.observeSequence("가 ")
+            val okNonReuse = hNonReuse.control.visualKeySequence(buildJsonObject {
+                put("session_id", hNonReuse.active.id)
+                put("observation_id", obs4)
+                put("visual_id", vis4)
+                put("visual_target_confirmed", true)
+                put("text", "가 ")
+                put("steps", steps4)
+            })
+            assertTrue("fresh external non-reuse sequence must succeed: ${okNonReuse.summary}", okNonReuse.success)
+            assertEquals(3, hNonReuse.touched.size)
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
     }
 
     // === P1-② (R4): In-flight perform() exception / CancellationException locks UNKNOWN across new observe & new session ===
