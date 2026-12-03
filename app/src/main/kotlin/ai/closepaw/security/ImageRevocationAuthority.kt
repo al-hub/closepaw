@@ -36,6 +36,24 @@ object ImageRevocationAuthority {
     @Synchronized
     fun isConsentStillValid(epoch: Long): Boolean = granted && this.epoch == epoch
 
+    /**
+     * Synchronous, non-suspending conditional commit linearized under this authority's monitor.
+     * Preserves the existing epoch-only contract (does not require `granted == true` so
+     * non-projection key-map fixtures with a stable epoch remain valid; OS/image disclosure gates
+     * still enforce `isConsentStillValid`).
+     *
+     * Lock order invariant: callers may hold `ControlSession` monitor before entering, and [commit]
+     * MUST perform only short, pure in-memory ledger updates (no I/O, OS calls, session calls/transitions,
+     * external callbacks, or swallowing of cancellation/exceptions).
+     *
+     * Returns `null` when [epoch] != [expectedEpoch]; otherwise returns the result of [commit].
+     */
+    @Synchronized
+    internal fun <T> commitIfEpochCurrent(expectedEpoch: Long, commit: () -> T): T? {
+        if (epoch != expectedEpoch) return null
+        return commit()
+    }
+
     fun getCurrentEpochValue(): Long = currentEpoch
 
     // Called under this object's monitor. Exhaustion fails closed rather than wrapping.

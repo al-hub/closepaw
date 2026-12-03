@@ -3,6 +3,7 @@ package ai.closepaw.ui.settings
 import ai.closepaw.BuildConfig
 import ai.closepaw.chatgpt.AndroidOpenAiTunnelBinaryResolver
 import ai.closepaw.chatgpt.McpExecutionSettings
+import ai.closepaw.chatgpt.McpLocalRouting
 import androidx.compose.material3.Switch
 import ai.closepaw.chatgpt.ChatGptMcpService
 import ai.closepaw.chatgpt.SecureMcpTunnelConfigStore
@@ -13,7 +14,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -38,6 +41,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun ChatGptConnectionCard() {
     val context = LocalContext.current
+    val localOnlyCandidate = McpLocalRouting.isCaptureCandidate(BuildConfig.APPLICATION_ID)
     val state by ChatGptMcpService.connectionState.collectAsState()
     val scope = rememberCoroutineScope()
     val executionSettings = remember(context) { McpExecutionSettings(context) }
@@ -51,6 +55,8 @@ internal fun ChatGptConnectionCard() {
         mutableStateOf(runCatching { configStore.load()?.tunnelId }.getOrNull())
     }
     var editingSecureTunnel by remember { mutableStateOf(false) }
+    var confirmCandidateSecure by remember { mutableStateOf(false) }
+    var releaseTunnelIdInput by remember { mutableStateOf("") }
     var tunnelIdInput by remember { mutableStateOf(configuredTunnelId.orEmpty()) }
     var runtimeKeyInput by remember { mutableStateOf("") }
     var configMessage by remember { mutableStateOf<String?>(null) }
@@ -80,7 +86,11 @@ internal fun ChatGptConnectionCard() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Text("Connect resumes automatically after app launch, reboot, or a temporary connection failure. Stop keeps it paused until you press Connect.", style = MaterialTheme.typography.bodySmall)
+        if (localOnlyCandidate) {
+            Text("Connect starts local MCP. A Debug Secure Tunnel starts only after you confirm.", style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text("Connect resumes automatically after app launch, reboot, or a temporary connection failure. Stop keeps it paused until you press Connect.", style = MaterialTheme.typography.bodySmall)
+        }
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Allow ChatGPT Termux execution", modifier = Modifier.weight(1f))
             Switch(checked = executionEnabled, onCheckedChange = {
@@ -248,6 +258,7 @@ internal fun ChatGptConnectionCard() {
             horizontalArrangement = Arrangement.End,
         ) {
             OutlinedButton(
+                enabled = !localOnlyCandidate,
                 onClick = {
                     secureTunnelProbe = "Probing Android secure tunnel runtime…"
                     scope.launch {
@@ -261,6 +272,7 @@ internal fun ChatGptConnectionCard() {
                 Text("Secure Tunnel Probe")
             }
             OutlinedButton(
+                enabled = !localOnlyCandidate,
                 onClick = {
                     secureTunnelDiagnostics = "Running secure tunnel diagnostics…"
                     scope.launch {
@@ -289,6 +301,46 @@ internal fun ChatGptConnectionCard() {
                     Text("Connect")
                 }
             }
+        }
+        if (BuildConfig.DEBUG && localOnlyCandidate && !state.running && configuredTunnelId != null && !editingSecureTunnel) {
+            OutlinedButton(onClick = { confirmCandidateSecure = true }) {
+                Text("Start Debug Secure Tunnel")
+            }
+        }
+        if (confirmCandidateSecure) {
+            val canStart = ChatGptMcpService.hasDistinctCandidateTunnel(configuredTunnelId, releaseTunnelIdInput)
+            AlertDialog(
+                onDismissRequest = {
+                    confirmCandidateSecure = false
+                    releaseTunnelIdInput = ""
+                },
+                title = { Text("Start Debug Secure Tunnel?") },
+                text = {
+                    OutlinedTextField(
+                        value = releaseTunnelIdInput,
+                        onValueChange = { releaseTunnelIdInput = it },
+                        label = { Text("Current Release Tunnel ID") },
+                        supportingText = { Text("Compared once with the saved Debug Tunnel ID. Never enter an API key.") },
+                        singleLine = true,
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        confirmCandidateSecure = false
+                        releaseTunnelIdInput = ""
+                    }) { Text("Cancel") }
+                },
+                confirmButton = {
+                    TextButton(enabled = canStart, onClick = {
+                        val releaseId = releaseTunnelIdInput
+                        confirmCandidateSecure = false
+                        releaseTunnelIdInput = ""
+                        scope.launch(Dispatchers.IO) {
+                            ChatGptMcpService.startCandidateSecure(context.applicationContext, releaseId)
+                        }
+                    }) { Text("Start") }
+                },
+            )
         }
     }
 }

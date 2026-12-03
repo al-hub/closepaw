@@ -1,6 +1,9 @@
 package ai.closepaw.qa
 
 import ai.closepaw.app.AgentService
+import ai.closepaw.app.PremiumControlDecorationMaskPolicy
+import android.graphics.Rect
+import android.graphics.RegionIterator
 import ai.closepaw.chatgpt.control.AndroidControlPort
 import ai.closepaw.chatgpt.control.ControlDiagnostics
 import ai.closepaw.chatgpt.control.GenericControl
@@ -220,6 +223,54 @@ class WindowVisualCaptureGeometryTest {
                 verify(exactly=1) { service.takeScreenshotOfWindow(23,any(),any()) }
             }
         }
+    }
+
+    @Test fun decorationMaskFeedsKeyboardCaptureAndNativeTouchRevalidation() = runBlocking {
+        val width = 60
+        val height = 100
+        val screen = TapBounds(0, 0, width, height)
+        val touch = TapBounds(0, 50, width, height)
+        val visible = Region(touch.left, touch.top, touch.right, touch.bottom)
+        for (rect in PremiumControlDecorationMaskPolicy.borderMaskRects(0, 0, width, height, 1f)) {
+            visible.op(Rect(rect.left, rect.top, rect.right, rect.bottom), Region.Op.DIFFERENCE)
+        }
+        val rows = mutableListOf<TapBounds>()
+        val iterator = RegionIterator(visible)
+        val rect = Rect()
+        while (iterator.next(rect)) rows.add(TapBounds(rect.left, rect.top, rect.right, rect.bottom))
+
+        val ime = IntArray(width * 90) { Color.BLACK or (it * 1201 and 0x00ffffff) }
+        suspend fun capture(changeOwnedPixel: Boolean) = Surface(width, height, IntArray(width * height) { Color.RED }
+            .also { display ->
+                ime.copyInto(display, width * 10)
+                if (changeOwnedPixel) display[57 * width + 22] = Color.WHITE
+            }).use { full ->
+            Surface(width, 90, ime).use { isolated ->
+                every { full.screenshot.timestamp } answers { SystemClock.uptimeMillis() }
+                every { isolated.screenshot.timestamp } answers { SystemClock.uptimeMillis() }
+                val service = service(23, isolated)
+                every { service.takeScreenshot(0, any(), any()) } answers {
+                    thirdArg<AccessibilityService.TakeScreenshotCallback>().onSuccess(full.screenshot)
+                }
+                val result = WindowVisualCapture.capture(service, 23, screen, "keyboard",
+                    display = true, visibleRegion = visible, surfaces = listOf(IsolatedVisualSurface(23, touch, rows)),
+                    nativeKeyboardDisplay = true)
+                assertNull(result.reason)
+                requireNotNull(result.proof).copy(sourceDisplayId = 0)
+            }
+        }
+        val witnessed = capture(false)
+        val repeated = capture(false)
+        val changed = capture(true)
+        val whole = TapBounds(20, 55, 26, 61)
+        val partial = TapBounds(8, 55, 12, 61)
+        assertEquals(whole, witnessed.map(whole))
+        assertTrue(witnessed.matchesNativeRevalidation(repeated))
+        assertTrue(witnessed.ownsKeyboardTouchPatch(whole))
+        assertFalse(witnessed.matchesNativeRevalidation(changed))
+        assertFalse(changed.ownsKeyboardTouchPatch(whole))
+        assertNull(witnessed.map(partial))
+        assertFalse(witnessed.ownsKeyboardTouchPatch(partial))
     }
 
     @Test fun localKeyboardCaptureDoesNotDispatchWhenAuthorityIsAlreadyRevoked() = runBlocking {

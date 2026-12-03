@@ -1,5 +1,7 @@
 package ai.closepaw.chatgpt.control
 
+import kotlinx.serialization.json.JsonObject
+
 /**
  * Read-only explanation of the exact existing sequence pixel gates.
  * This never grants a touch, changes regions, or retains image contents.
@@ -12,6 +14,23 @@ internal object KeyboardSequencePixelProof {
         IMAGE_RECT_OUTSIDE_NODE("image_rect_outside_node"),
         NODE_OUTSIDE_IME("node_outside_ime"),
         NODE_PIXELS_NOT_DISCLOSED("node_pixels_not_disclosed"),
+    }
+
+    /**
+     * Pure deterministic geometry check independent of disclosure masks (no crop recovery or
+     * mask decisions). Used to reject geometrically impossible requests before charging the
+     * initial proof renewal budget.
+     */
+    fun deterministicGeometryFailure(
+        proof: VisualTargetProof,
+        imageRect: TapBounds,
+        node: TapBounds,
+        ime: TapBounds,
+    ): Failure? {
+        val mapped = proof.mapGeometry(imageRect) ?: return Failure.IMAGE_RECT_OUTSIDE_FRAME
+        if (!node.contains(mapped)) return Failure.IMAGE_RECT_OUTSIDE_NODE
+        if (!ime.contains(node)) return Failure.NODE_OUTSIDE_IME
+        return null
     }
 
     fun failure(proof: VisualTargetProof, imageRect: TapBounds, node: TapBounds, ime: TapBounds,
@@ -92,4 +111,33 @@ internal object KeyboardSequencePixelProof {
         return best
     }
 
+}
+
+/**
+ * Redacted per-key pixel certification outcome. Never stores raw OCR text,
+ * absolute screen coordinates, window IDs, or pixel bytes.
+ */
+internal data class PixelCertificationOutcome(
+    val crop: TapBounds? = null,
+    val method: String = "none",
+    val failureStage: String? = null,
+    val proofAgeMs: Long = -1L,
+    val cropWidth: Int = 0,
+    val cropHeight: Int = 0,
+    val ocrAttempted: Boolean = false,
+    val ocrLabelMatched: Boolean? = null,
+    val ocrConfidenceBucket: String = "not_run",
+    val elapsedMs: Long = 0L,
+    val visualSourceFailure: VisualSourceFailure? = null,
+    val captureWindowChanges: JsonObject? = null,
+) {
+    companion object {
+        fun confidenceBucket(confidence: Float?): String = when {
+            confidence == null || !confidence.isFinite() -> "missing"
+            confidence >= 0.92f -> "ge_0_92"
+            confidence >= 0.80f -> "0_80_to_0_91"
+            confidence >= 0.50f -> "0_50_to_0_79"
+            else -> "lt_0_50"
+        }
+    }
 }

@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -30,18 +31,25 @@ import kotlinx.coroutines.withContext
 class ChatGptMcpService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
+    private val localMcpPort = McpLocalRouting.port(BuildConfig.APPLICATION_ID)
+    private val localOnlyCandidate = McpLocalRouting.isCaptureCandidate(BuildConfig.APPLICATION_ID)
     private lateinit var server: McpHttpServer
-    private lateinit var tunnel: TunnelProvider
-    private lateinit var reconnect: TunnelReconnectController
+    private var reconnect: TunnelReconnectController? = null
+    private var candidateSecureOptIn = false
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("Starting ChatGPT connection…"))
 
+        // Candidate output overrides apply to the installed APK, so use its package metadata.
+        val candidateInfo = if (localOnlyCandidate) packageManager.getPackageInfo(packageName, 0) else null
         val statusTool = ClosePawStatusTool(
-            versionName = BuildConfig.VERSION_NAME,
-            versionCode = BuildConfig.VERSION_CODE,
+            versionName = candidateInfo?.versionName ?: BuildConfig.VERSION_NAME,
+            versionCode = candidateInfo?.let { PackageInfoCompat.getLongVersionCode(it).toInt() }
+                ?: BuildConfig.VERSION_CODE,
+            applicationId = BuildConfig.APPLICATION_ID,
+            buildCommitSha = BuildConfig.CAPTURE_QA_SOURCE_SHA,
         )
         val executionSettings = McpExecutionSettings(this)
         val reader = AndroidReadAppTool()
@@ -49,7 +57,7 @@ class ChatGptMcpService : Service() {
         val readApp = ReadAppTool { app -> synchronized(readLock) { reader.read(app) } }
         val operations = AndroidOperationRuntime(this, scope, readApp, executionSettings)
         server = McpHttpServer(
-            port = McpHttpServer.DEFAULT_PORT,
+            port = localMcpPort,
             mcpPath = executionSettings.endpointPath(),
             handler = McpJsonRpcHandler(
                 runtimeInfoEnabled = true,
@@ -63,20 +71,38 @@ class ChatGptMcpService : Service() {
                 } },
             ),
         )
+        if (!localOnlyCandidate) configureTunnel()
+    }
+
+    private fun configureTunnel(secureOnly: Boolean = false, releaseTunnelId: String? = null) {
         val secureConfigStore = SecureMcpTunnelConfigStore(this)
         val secureConfig = runCatching { secureConfigStore.load() }.getOrNull()
-        tunnel = if (secureConfig != null) {
+        if (secureOnly && secureConfig == null) {
+            updateState { it.copy(error = "secure_tunnel_not_configured") }
+            return
+        }
+        if (secureOnly && !hasDistinctCandidateTunnel(secureConfig?.tunnelId, releaseTunnelId)) {
+            updateState { it.copy(error = "debug_requires_distinct_release_tunnel_id") }
+            return
+        }
+        val tunnel = if (secureConfig != null) {
             OpenAiSecureTunnelProvider(
                 binaryResolver = AndroidOpenAiTunnelBinaryResolver(this),
                 configProvider = { secureConfig },
                 mcpPath = server.mcpPath,
+                // The candidate's native child receives the actual bound proxy port.
+                controlPlaneProxy = if (secureOnly) AndroidControlPlaneConnectProxy(listenPort = 0)
+                    else AndroidControlPlaneConnectProxy(),
                 scope = scope,
+                exclusiveHandoff = secureOnly,
+                healthPort = McpLocalRouting.secureTunnelHealthPort(secureOnly),
             )
         } else {
             CloudflareQuickTunnelProvider(AndroidCloudflaredBinaryResolver(this), scope = scope)
         }
         reconnect = TunnelReconnectController(
             scope, tunnel, { ChatGptConnectionSettings(this).enabled },
+            allowRetry = !secureOnly,
             onFailure = { reason ->
                 updateState { current ->
                     if (connectionActive()) ChatGptConnectionState(
@@ -134,7 +160,7 @@ class ChatGptMcpService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CONTROL_STOP) {
             ai.closepaw.app.AgentService.instance?.stopRemoteAndLocalControl()
-            return START_STICKY
+            return restartMode()
         }
         if (intent?.action == ACTION_STOP) {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -146,12 +172,19 @@ class ChatGptMcpService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startConnection()
-        return START_STICKY
+        val requestCandidateSecure = intent?.action == ACTION_START_CANDIDATE_SECURE
+        if (requestCandidateSecure && !allowsCandidateSecureStart(BuildConfig.DEBUG, localOnlyCandidate)) {
+            if (!started.get()) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        startConnection(requestCandidateSecure, intent?.getStringExtra(EXTRA_RELEASE_TUNNEL_ID))
+        return restartMode()
     }
 
+    private fun restartMode() = if (candidateSecureOptIn) START_NOT_STICKY else START_STICKY
+
     override fun onDestroy() {
-        reconnect.stop()
+        reconnect?.stop()
         server.stop()
         started.set(false)
         updateState(if (ChatGptConnectionSettings.persistenceBlocked) intentPersistenceFailure()
@@ -162,12 +195,15 @@ class ChatGptMcpService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startConnection() {
+    private fun startConnection(requestCandidateSecure: Boolean, releaseTunnelId: String?) {
         if (!started.compareAndSet(false, true)) return
+        candidateSecureOptIn = requestCandidateSecure
         try {
             server.start()
-            updateState(ChatGptConnectionState(running = true, phase = "Local MCP ready"))
-            reconnect.start(McpHttpServer.DEFAULT_PORT)
+            updateState(ChatGptConnectionState(running = true,
+                phase = if (localOnlyCandidate) "Debug local MCP ready" else "Local MCP ready"))
+            if (candidateSecureOptIn) configureTunnel(secureOnly = true, releaseTunnelId = releaseTunnelId)
+            reconnect?.start(localMcpPort)
         } catch (error: Exception) {
             started.set(false)
             server.stop()
@@ -227,6 +263,8 @@ class ChatGptMcpService : Service() {
 
     companion object {
         private const val ACTION_START = "ai.closepaw.chatgpt.START"
+        private const val ACTION_START_CANDIDATE_SECURE = "ai.closepaw.chatgpt.START_CANDIDATE_SECURE"
+        private const val EXTRA_RELEASE_TUNNEL_ID = "ai.closepaw.chatgpt.RELEASE_TUNNEL_ID"
         private const val ACTION_CONTROL_STOP = "ai.closepaw.chatgpt.CONTROL_STOP"
         private const val ACTION_STOP = "ai.closepaw.chatgpt.STOP"
         private const val NOTIFICATION_CHANNEL_ID = "closepaw_chatgpt_connection"
@@ -236,12 +274,29 @@ class ChatGptMcpService : Service() {
         internal val connectionState: StateFlow<ChatGptConnectionState> = _connectionState.asStateFlow()
 
         /** Invoked on IO by the device UI; never authorize startup after a failed write. */
-        @Synchronized fun start(context: Context) {
+        @Synchronized fun start(context: Context) = startFromUi(context, ACTION_START)
+
+        @Synchronized internal fun startCandidateSecure(context: Context, releaseTunnelId: String) {
+            if (!allowsCandidateSecureStart(BuildConfig.DEBUG, McpLocalRouting.isCaptureCandidate(context.packageName))) return
+            startFromUi(context, ACTION_START_CANDIDATE_SECURE, releaseTunnelId.trim())
+        }
+
+        internal fun allowsCandidateSecureStart(debugBuild: Boolean, captureCandidate: Boolean) =
+            debugBuild && captureCandidate
+
+        internal fun hasDistinctCandidateTunnel(candidateId: String?, releaseId: String?): Boolean {
+            val candidate = candidateId?.trim() ?: return false
+            val release = releaseId?.trim() ?: return false
+            val pattern = SecureMcpTunnelConfigStore.TUNNEL_ID_REGEX
+            return pattern.matches(candidate) && pattern.matches(release) && candidate != release
+        }
+
+        private fun startFromUi(context: Context, action: String, releaseTunnelId: String? = null) {
             if (!ChatGptConnectionSettings(context).persistEnabled(true)) {
                 updateState(intentPersistenceFailure())
                 return
             }
-            requestConnectionStart("connect_start_blocked") { requestStart(context) }
+            requestConnectionStart("connect_start_blocked") { requestStart(context, action, releaseTunnelId) }
         }
 
         internal fun requestConnectionStart(failurePrefix: String, request: () -> Unit): Boolean =
@@ -252,10 +307,12 @@ class ChatGptMcpService : Service() {
                 ))
             }.isSuccess
 
-        private fun requestStart(context: Context) {
+        private fun requestStart(context: Context, action: String = ACTION_START, releaseTunnelId: String? = null) {
             ContextCompat.startForegroundService(
                 context,
-                Intent(context, ChatGptMcpService::class.java).setAction(ACTION_START),
+                Intent(context, ChatGptMcpService::class.java).setAction(action).apply {
+                    if (releaseTunnelId != null) putExtra(EXTRA_RELEASE_TUNNEL_ID, releaseTunnelId)
+                },
             )
         }
 
@@ -274,9 +331,12 @@ class ChatGptMcpService : Service() {
 
         suspend fun restore(context: Context) = withContext(Dispatchers.IO) {
             if (!ChatGptConnectionSettings(context).enabled) return@withContext
-            val configured = runCatching { SecureMcpTunnelConfigStore(context).load() != null }.getOrDefault(false)
+            val localOnlyCandidate = McpLocalRouting.isCaptureCandidate(BuildConfig.APPLICATION_ID)
+            val configured = !localOnlyCandidate &&
+                runCatching { SecureMcpTunnelConfigStore(context).load() != null }.getOrDefault(false)
             synchronized(Companion) {
-                if (ChatGptAutoConnectPolicy.shouldRestore(configured, ChatGptConnectionSettings(context).enabled)) {
+                if (ChatGptAutoConnectPolicy.shouldRestore(configured, ChatGptConnectionSettings(context).enabled,
+                        localOnlyCandidate = localOnlyCandidate)) {
                     requestConnectionStart("auto_connect_blocked") { requestStart(context) }
                 }
             }

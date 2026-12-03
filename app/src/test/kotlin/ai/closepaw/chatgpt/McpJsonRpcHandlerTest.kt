@@ -11,6 +11,7 @@ import org.junit.Test
 
 class McpJsonRpcHandlerTest {
     private val json = Json
+    private val candidateCommit = "b2e4f8353eba5e3c76f39152627a22f6fd183875"
 
     @Test
     fun initializeAdvertisesOnlyToolsCapability() {
@@ -71,7 +72,7 @@ class McpJsonRpcHandlerTest {
 
     @Test
     fun getStatusReturnsActualClosePawIdentity() {
-        val handler = McpJsonRpcHandler(ClosePawStatusTool("0.1.17", 18))
+        val handler = McpJsonRpcHandler(ClosePawStatusTool("0.1.17", 18, "ai.closepaw", candidateCommit))
         val response = handler.handle(
             """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"""
         )
@@ -81,6 +82,48 @@ class McpJsonRpcHandlerTest {
         assertThat(structured["status"]!!.jsonPrimitive.content).isEqualTo("succeeded")
         assertThat(structured["app"]!!.jsonPrimitive.content).isEqualTo("ClosePaw")
         assertThat(structured["version_name"]!!.jsonPrimitive.content).isEqualTo("0.1.17")
+        assertThat(structured.keys).doesNotContain("application_id")
+        assertThat(structured.keys).doesNotContain("build_commit_sha")
+    }
+
+    @Test
+    fun getStatusIdentifiesCaptureCandidateAndItsBuild() {
+        val handler = McpJsonRpcHandler(
+            ClosePawStatusTool("0.1.170-capturecandidate", 171, "ai.closepaw.capturecandidate", candidateCommit)
+        )
+        val response = handler.handle(
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"""
+        )
+
+        val structured = json.parseToJsonElement(response.body!!).jsonObject["result"]!!
+            .jsonObject["structuredContent"]!!.jsonObject
+        assertThat(structured["application_id"]!!.jsonPrimitive.content).isEqualTo("ai.closepaw.capturecandidate")
+        assertThat(structured["build_commit_sha"]!!.jsonPrimitive.content).isEqualTo(candidateCommit)
+        assertThat(structured["version_code"]!!.jsonPrimitive.content).isEqualTo("171")
+    }
+
+    @Test
+    fun getStatusOmitsUnverifiedCandidateBuildCommit() {
+        val invalidCommits = listOf(null, "", "unavailable", candidateCommit.take(12), "x".repeat(40))
+        for (commit in invalidCommits) {
+            val snapshot = ClosePawStatusTool("0.1.170-capturecandidate", 171, "ai.closepaw.capturecandidate", commit)
+                .snapshot()
+            assertThat(snapshot["application_id"]!!.jsonPrimitive.content).isEqualTo("ai.closepaw.capturecandidate")
+            assertThat(snapshot.keys).doesNotContain("build_commit_sha")
+        }
+    }
+
+    @Test
+    fun candidateBuildIdentityDoesNotChangeInitializeResponse() {
+        val request = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"""
+        val version = "0.1.170-capturecandidate"
+        val baseline = McpJsonRpcHandler(ClosePawStatusTool(version, 171)).handle(request)
+        val candidate = McpJsonRpcHandler(
+            ClosePawStatusTool(version, 171, "ai.closepaw.capturecandidate", candidateCommit)
+        ).handle(request)
+
+        assertThat(candidate.statusCode).isEqualTo(200)
+        assertThat(candidate.body).isEqualTo(baseline.body)
     }
 
     @Test

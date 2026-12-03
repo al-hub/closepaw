@@ -56,17 +56,23 @@ internal open class PremiumControlDecoration(
     internal fun screenshotMask(): Region {
         getLocationOnScreen(position)
         val left=position[0]; val top=position[1]
-        val outer=Rect(left,top,left+width,top+height)
-        val margin=kotlin.math.ceil(40*density.toDouble()).toInt()
-        val region=Region(outer)
-        val inner=Rect(outer).apply { inset(margin,margin) }
-        if (!inner.isEmpty) region.op(inner,Region.Op.DIFFERENCE)
+        val region=Region()
+        for (r in PremiumControlDecorationMaskPolicy.borderMaskRects(left, top, width, height, density)) {
+            region.op(Rect(r.left, r.top, r.right, r.bottom), Region.Op.UNION)
+        }
+        val effectMargin = PremiumControlDecorationMaskPolicy.effectMarginPx(density)
         fun mask(rect: RectF, padding: Int) {
             val covered=Rect(); rect.roundOut(covered); covered.inset(-padding,-padding)
             region.op(covered,Region.Op.UNION)
         }
-        target?.let { mask(it,margin) }
-        effect?.let { mask(it.bounds,margin) }
+        target?.let { mask(it, effectMargin) }
+        effect?.let { event ->
+            mask(event.bounds, effectMargin)
+            if (event.kind == "tap" && event.x != null && event.y != null) {
+                mask(RectF(event.x, event.y, event.x, event.y),
+                    PremiumControlDecorationMaskPolicy.tapMarginPx(density))
+            }
+        }
         return region
     }
     override fun onDraw(canvas: Canvas) {
@@ -93,16 +99,26 @@ internal open class PremiumControlDecoration(
             }
         }
         val breath = if (animate) (.5 + .5 * sin(now / 1050.0)).toFloat() else .5f
-        val edge = RectF(3 * density, 3 * density, width - 3 * density, height - 3 * density)
-        paint.shader = null; paint.style = Paint.Style.STROKE; paint.color = accent
-        // Layered low-alpha strokes avoid expensive full-screen blur layers.
-        for (layer in 3 downTo 1) {
-            paint.strokeWidth = (2 + layer * 3) * density
-            paint.alpha = (5 + 7 * breath).toInt()
-            canvas.drawRoundRect(edge, 25 * density, 25 * density, paint)
+        val geometry = PremiumControlDecorationMaskPolicy
+        val inset = geometry.BORDER_INSET_DP * density
+        val radius = geometry.BORDER_RADIUS_DP * density
+        val edge = RectF(inset, inset, width - inset, height - inset)
+        val borderClip = canvas.save()
+        try {
+            // The capture mask covers the border inside these same view bounds.
+            canvas.clipRect(0, 0, width, height)
+            paint.shader = null; paint.style = Paint.Style.STROKE; paint.color = accent
+            for (layer in geometry.BORDER_LAYERS downTo 1) {
+                paint.strokeWidth = geometry.layerStrokeDp(layer) * density
+                paint.alpha = (5 + 7 * breath).toInt()
+                canvas.drawRoundRect(edge, radius, radius, paint)
+            }
+            paint.strokeWidth = geometry.MAIN_STROKE_DP * density
+            paint.alpha = (115 + 45 * breath).toInt()
+            canvas.drawRoundRect(edge, radius, radius, paint)
+        } finally {
+            canvas.restoreToCount(borderClip)
         }
-        paint.strokeWidth = 2 * density; paint.alpha = (115 + 45 * breath).toInt()
-        canvas.drawRoundRect(edge, 25 * density, 25 * density, paint)
         getLocationOnScreen(position)
         target?.let { bounds ->
             val age = now - targetAt
@@ -119,12 +135,7 @@ internal open class PremiumControlDecoration(
                 // A native node click/scroll has no known finger path. Only tap gets a point ripple.
                 if (event.kind == "tap" && event.x != null && event.y != null) {
                     val x = event.x - position[0]; val y = event.y - position[1]
-                    paint.shader = RadialGradient(x, y, 28 * density, intArrayOf(withAlpha(tint, (65 * opacity).toInt()), Color.TRANSPARENT), null, Shader.TileMode.CLAMP)
-                    paint.style = Paint.Style.FILL; paint.alpha = 255
-                    canvas.drawCircle(x, y, 28 * density, paint); paint.shader = null
-                    paint.style = Paint.Style.STROKE; paint.strokeWidth = 2 * density
-                    paint.color = tint; paint.alpha = (190 * opacity).toInt()
-                    canvas.drawCircle(x, y, (if (animate) 9 + 28 * progress else 16f) * density, paint)
+                    drawTapFeedback(canvas, x, y, tint, opacity, animate, progress)
                 }
                 if (event.kind.startsWith("scroll")) drawDirection(canvas, rect, event.kind.endsWith("up"), tint, opacity)
             }
@@ -140,6 +151,21 @@ internal open class PremiumControlDecoration(
             if (remaining != Long.MAX_VALUE) postInvalidateDelayed(remaining)
         }
     }
+    internal fun drawTapFeedback(
+        canvas: Canvas, x: Float, y: Float, tint: Int, opacity: Float, animate: Boolean, progress: Float,
+    ) {
+        val geometry = PremiumControlDecorationMaskPolicy
+        val glowRadius = geometry.TAP_GLOW_DP * density
+        paint.shader = RadialGradient(x, y, glowRadius, intArrayOf(withAlpha(tint, (65 * opacity).toInt()), Color.TRANSPARENT), null, Shader.TileMode.CLAMP)
+        paint.style = Paint.Style.FILL; paint.alpha = 255
+        canvas.drawCircle(x, y, glowRadius, paint); paint.shader = null
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = geometry.TAP_RING_STROKE_DP * density
+        paint.color = tint; paint.alpha = (190 * opacity).toInt()
+        val ringRadius = if (animate) geometry.TAP_RING_START_DP + geometry.TAP_RING_SWEEP_DP * progress
+            else geometry.TAP_RING_STILL_DP
+        canvas.drawCircle(x, y, ringRadius * density, paint)
+    }
+
     private fun local(rect: RectF) = RectF(rect).apply { offset(-position[0].toFloat(), -position[1].toFloat()) }
     private fun withAlpha(color: Int, alpha: Int) = (color and 0x00ffffff) or (alpha.coerceIn(0, 255) shl 24)
     private fun drawTarget(canvas: Canvas, rect: RectF, color: Int, opacity: Float, planned: Boolean) {

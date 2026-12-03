@@ -6,9 +6,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Loopback-only HTTP CONNECT proxy used to let Android's Java networking stack
@@ -21,52 +21,85 @@ internal class AndroidControlPlaneConnectProxy(
     private val listenPort: Int = 18426,
     private val allowedHost: String = "api.openai.com",
 ) {
-    private val running = AtomicBoolean(false)
     private val workers: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "closepaw-control-plane-proxy-worker").apply { isDaemon = true }
     }
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
+    private val activeSockets = mutableSetOf<Socket>()
 
+    @Synchronized
     fun start(): String {
-        if (running.get()) return "http://$listenHost:$listenPort"
-        val server = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(listenHost), listenPort), 8)
+        serverSocket?.let { return "http://$listenHost:${it.localPort}" }
+        val server = ServerSocket()
+        try {
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(InetAddress.getByName(listenHost), listenPort), 8)
+        } catch (error: Exception) {
+            runCatching { server.close() }
+            throw error
         }
         serverSocket = server
-        running.set(true)
         acceptThread = Thread({
-            while (running.get()) {
+            while (!server.isClosed) {
                 try {
                     val client = server.accept()
-                    workers.execute { handleClient(client) }
-                } catch (_: Exception) {
-                    if (running.get()) {
-                        // Keep the accept loop alive for transient client errors.
+                    if (trackSocket(server, client)) {
+                        workers.execute {
+                            try {
+                                handleClient(server, client)
+                            } catch (error: SocketException) {
+                                if (serverSocket === server) throw error
+                            } finally {
+                                closeTrackedSocket(client)
+                            }
+                        }
                     }
+                } catch (_: Exception) {
+                    // The loop exits if this listener was closed during stop.
                 }
             }
         }, "closepaw-control-plane-proxy-accept").apply {
             isDaemon = true
             start()
         }
-        return "http://$listenHost:$listenPort"
+        return "http://$listenHost:${server.localPort}"
     }
 
+    @Synchronized
     fun stop() {
-        running.set(false)
-        runCatching { serverSocket?.close() }
+        val listener = serverSocket
         serverSocket = null
+        runCatching { listener?.close() }
+        activeSockets.forEach { socket -> runCatching { socket.close() } }
+        activeSockets.clear()
         acceptThread?.interrupt()
         acceptThread = null
     }
 
-    private fun handleClient(client: Socket) {
+    @Synchronized
+    private fun trackSocket(listener: ServerSocket, socket: Socket): Boolean {
+        if (serverSocket !== listener) {
+            runCatching { socket.close() }
+            return false
+        }
+        activeSockets.add(socket)
+        return true
+    }
+
+    @Synchronized
+    private fun closeTrackedSocket(socket: Socket) {
+        activeSockets.remove(socket)
+        runCatching { socket.close() }
+    }
+
+    private fun handleClient(listener: ServerSocket, client: Socket) {
         client.use { inbound ->
+            if (serverSocket !== listener) return
             inbound.soTimeout = 15_000
             val reader = BufferedReader(InputStreamReader(inbound.getInputStream(), Charsets.US_ASCII))
             val requestLine = reader.readLine() ?: return
+            if (serverSocket !== listener) return
             val parts = requestLine.split(' ')
             if (parts.size < 3 || !parts[0].equals("CONNECT", ignoreCase = true)) {
                 writeResponse(inbound, "405 Method Not Allowed")
@@ -91,7 +124,9 @@ internal class AndroidControlPlaneConnectProxy(
                 if (header.isEmpty()) break
             }
 
+            if (serverSocket !== listener) return
             val outbound = Socket()
+            if (!trackSocket(listener, outbound)) return
             try {
                 // java.net.Socket(host, port) / InetSocketAddress(host, port) uses
                 // Android's platform resolver rather than the child Go runtime's
@@ -113,7 +148,7 @@ internal class AndroidControlPlaneConnectProxy(
             } catch (_: Exception) {
                 if (!outbound.isConnected) writeResponse(inbound, "502 Bad Gateway")
             } finally {
-                runCatching { outbound.close() }
+                closeTrackedSocket(outbound)
             }
         }
     }

@@ -17,6 +17,16 @@ class ChatGptAutoConnectTest {
 
     @Test fun explicitStopSurvivesActivityResumeAndBootRestore() {
         assertFalse(ChatGptAutoConnectPolicy.shouldRestore(configured = true, enabled = false))
+        assertFalse(ChatGptAutoConnectPolicy.shouldRestore(configured = false, enabled = false, localOnlyCandidate = true))
+    }
+
+    @Test fun optedInCaptureCandidateRestoresLocalOnlyButProductionStillRequiresConfig() {
+        assertTrue(ChatGptAutoConnectPolicy.shouldRestore(
+            configured = false, enabled = true, localOnlyCandidate = true))
+        assertFalse(ChatGptAutoConnectPolicy.shouldRestore(
+            configured = false, enabled = true, localOnlyCandidate = false))
+        assertTrue(ChatGptAutoConnectPolicy.shouldRestore(
+            configured = true, enabled = true, localOnlyCandidate = false))
     }
 
     @Test fun processFailureRetriesAndDuplicateStartDoesNotCreateAnotherLoop() = runTest {
@@ -35,6 +45,20 @@ class ChatGptAutoConnectTest {
         runCurrent()
         assertEquals(2, tunnel.starts)
         controller.stop()
+    }
+
+    @Test fun candidateTunnelFailureStopsWithoutRetrying() = runTest {
+        val tunnel = FakeTunnel()
+        val controller = TunnelReconnectController(backgroundScope, tunnel, { true }, allowRetry = false)
+        controller.start(18428)
+        runCurrent()
+        assertEquals(1, tunnel.starts)
+        tunnel.status.value = TunnelStatus.Failed("secure_tunnel_io_failed:IOException")
+        runCurrent()
+        advanceTimeBy(120000)
+        runCurrent()
+        assertEquals(1, tunnel.starts)
+        assertEquals(TunnelStatus.Stopped, tunnel.status.value)
     }
 
     @Test fun stopDuringBackoffCancelsReconnect() = runTest {
