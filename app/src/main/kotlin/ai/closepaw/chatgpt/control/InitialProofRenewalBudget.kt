@@ -30,17 +30,22 @@ internal data class InitialProofRenewalReserve(
  *
  * Strictly separated from runtime `SequenceRecoveryBudget` (3 attempts / 15s):
  * - Canonical per-editor [GoalState] shared across `native:X` and unique `resource:Y` aliases
- *   when window continuity is proven, consuming only ONE tracked goal slot (`<= 64`, 0 eviction).
+ *   when editor continuity ([EditorIdentityDescriptor.continuityAnchor]) is proven, consuming
+ *   only ONE tracked goal slot (`<= 64`, 0 eviction).
  * - Keyed solely by stable [GoalEditorKey] `(packageName, sourcePackage, stableEditor, className)`
  *   so new sessions, new epochs, new consent epochs, new `request_id`s, re-observe,
  *   `GenericControl.invalidate()`, or same-process reconnects NEVER reset budget or UNKNOWN locks.
- * - `windowId` is NEVER part of the map key; it is checked ONLY to gate new alias bindings.
+ * - `continuityAnchor` hashes `(windowId, bounds, windowContext, configurationRevision)` without
+ *   retaining raw values and is enforced consistently across all existing-state re-entries.
+ * - Full key quarantine (`quarantinedKeys <= 64`, overflow fail-closed) with transitive unbound-key
+ *   quarantine and full 2-state conflict quarantine prevents solo-key bypasses after any conflict.
  * - Duplicate `resourceId`s are isolated in [ambiguousResourceKeys] (`<= 64` + fail-closed overflow)
  *   so unrelated sibling editors never merge while bypasses of previously tracked states fail closed.
  * - Capped at [MAX_GOAL_INITIAL_PROOF_RENEWALS] (12) renewals per editor goal and 1 claim per
  *   `(goalState, checkpointKey)` with ZERO refunds on failure.
  * - Permanently locks on UNKNOWN or in-flight Throwable/CancellationException across stable,
- *   alias, duplicate-resource, and anonymous transitions.
+ *   alias, duplicate-resource, and anonymous transitions, and simultaneously quarantines unbound
+ *   keys arriving on an UNKNOWN-locked scope.
  */
 internal class InitialProofRenewalLedger(
     private val maxRenewals: Int = MAX_GOAL_INITIAL_PROOF_RENEWALS,
@@ -75,8 +80,8 @@ internal class InitialProofRenewalLedger(
 
     /**
      * Normalized editor identity extracted from one verified frame.
-     * `windowId` is never hashed/keyed into maps and is used solely to validate window continuity
-     * when establishing a brand-new `native:X <-> unique resource:Y` alias binding.
+     * `continuityAnchor` is a one-way hash of `(windowId, editor.bounds, windowContext,
+     * configurationRevision)` — never stored as a map key and never retaining raw coordinates/text.
      */
     internal data class EditorIdentityDescriptor(
         val primaryKey: GoalEditorKey?,
@@ -84,6 +89,7 @@ internal class InitialProofRenewalLedger(
         val duplicateResourceKey: GoalEditorKey?,
         val anonymousScope: AnonymousEditorScope,
         val windowId: Int,
+        val continuityAnchor: String = computeContinuityAnchor(windowId, "", "", 0L),
     )
 
     /**
@@ -99,7 +105,7 @@ internal class InitialProofRenewalLedger(
     )
 
     internal class GoalState(
-        var anchorWindowId: Int? = null,
+        val anchorContinuity: String,
     ) {
         var used: Int = 0
         var confirmedKeyOrdinal: Int = 0
@@ -107,11 +113,16 @@ internal class InitialProofRenewalLedger(
         val claimedCheckpoints: MutableSet<CheckpointKey> = LinkedHashSet()
         var boundNativeKey: GoalEditorKey? = null
         var boundResourceKey: GoalEditorKey? = null
-        var windowContinuityBroken: Boolean = false
+        var continuityBroken: Boolean = false
+        var quarantined: Boolean = false
     }
 
-    /** Opaque handle pinned to the exact [GoalState] admitted at claim/reserve time. */
-    internal class GoalLedgerHandle internal constructor(internal val state: GoalState)
+    /** Opaque handle pinned to the exact [GoalState] and [continuityAnchor] admitted at claim/reserve time. */
+    internal class GoalLedgerHandle internal constructor(
+        internal val state: GoalState,
+        internal val continuityAnchor: String,
+        internal val admittedDuplicateResourceKey: GoalEditorKey? = null,
+    )
 
     private data class StateResolution(
         val state: GoalState?,
@@ -123,6 +134,9 @@ internal class InitialProofRenewalLedger(
     private val trackedStates = LinkedHashSet<GoalState>()
     private val keyToState = LinkedHashMap<GoalEditorKey, GoalState>()
     private var overflowUnknownLocked: Boolean = false
+
+    private val quarantinedKeys = LinkedHashSet<GoalEditorKey>()
+    private var quarantineOverflow: Boolean = false
 
     private val ambiguousResourceKeys = LinkedHashSet<GoalEditorKey>()
     private var ambiguousResourceOverflow: Boolean = false
@@ -138,6 +152,8 @@ internal class InitialProofRenewalLedger(
 
     internal fun trackedGoalCount(): Int = synchronized(lock) { trackedStates.size }
 
+    internal fun trackedQuarantinedKeyCount(): Int = synchronized(lock) { quarantinedKeys.size }
+
     internal fun trackedAnonymousUnknownCount(): Int = synchronized(lock) { anonymousUnknownLocked.size }
 
     internal fun trackedStableFallbackUnknownCount(): Int = synchronized(lock) { stableUnknownFallbackScopes.size }
@@ -150,7 +166,38 @@ internal class InitialProofRenewalLedger(
         ambiguousResourceOverflow || key in ambiguousResourceKeys
     }
 
+    internal fun isKeyQuarantined(key: GoalEditorKey): Boolean = synchronized(lock) {
+        quarantineOverflow || key in quarantinedKeys || keyToState[key]?.quarantined == true
+    }
+
     private fun isResourceKey(key: GoalEditorKey): Boolean = key.stableEditor.startsWith("resource:")
+
+    private fun quarantineKeyLocked(key: GoalEditorKey) {
+        if (key !in quarantinedKeys) {
+            if (quarantinedKeys.size >= maxTrackedGoals) {
+                quarantineOverflow = true
+            } else {
+                quarantinedKeys.add(key)
+            }
+        }
+    }
+
+    private fun quarantineUnboundKeysLocked(descriptor: EditorIdentityDescriptor) {
+        descriptor.primaryKey?.takeIf { keyToState[it] == null }?.let { quarantineKeyLocked(it) }
+        descriptor.uniqueAliasKey?.takeIf { keyToState[it] == null }?.let { quarantineKeyLocked(it) }
+        descriptor.duplicateResourceKey?.let { quarantineKeyLocked(it) }
+    }
+
+    private fun quarantineStateLocked(state: GoalState) {
+        state.quarantined = true
+        state.boundNativeKey?.let { quarantineKeyLocked(it) }
+        state.boundResourceKey?.let { quarantineKeyLocked(it) }
+    }
+
+    private fun isKeyOrStateQuarantinedLocked(key: GoalEditorKey?): Boolean {
+        if (key == null) return false
+        return key in quarantinedKeys || keyToState[key]?.quarantined == true
+    }
 
     private fun recordAmbiguousResourceLocked(key: GoalEditorKey) {
         if (key !in ambiguousResourceKeys) {
@@ -187,12 +234,15 @@ internal class InitialProofRenewalLedger(
     }
 
     /**
-     * Single canonical state resolution & alias-binding rule shared by BOTH [claim] and
-     * [reserveOrReject] under [lock].
+     * Single canonical state resolution, quarantine, continuity, and alias-binding rule shared by
+     * [claim], [reserveOrReject], and [verifyAdmittedContinuation] under [lock].
      */
     private fun resolveOrCreateStateLocked(descriptor: EditorIdentityDescriptor): StateResolution {
-        // Step 1: Existing UNKNOWN locks always take highest precedence.
+        // Step 1: Existing UNKNOWN locks always take highest precedence, and simultaneously
+        // quarantine + unknown-lock any unbound key arriving on the locked scope.
         if (isScopeUnknownLockedLocked(descriptor)) {
+            quarantineUnboundKeysLocked(descriptor)
+            descriptor.primaryKey?.takeIf { keyToState[it] == null }?.let { recordUnknownAliasLocked(it) }
             return StateResolution(
                 state = null,
                 denialReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED,
@@ -200,39 +250,67 @@ internal class InitialProofRenewalLedger(
             )
         }
 
-        // Step 2: Record duplicate resourceId ambiguity regardless of nativeEditorId presence.
+        // Step 2: Full 3-key quarantine & overflow check with transitive unbound-key quarantine.
+        val anyQuarantined = quarantineOverflow ||
+            isKeyOrStateQuarantinedLocked(descriptor.primaryKey) ||
+            isKeyOrStateQuarantinedLocked(descriptor.uniqueAliasKey) ||
+            isKeyOrStateQuarantinedLocked(descriptor.duplicateResourceKey)
+        if (anyQuarantined) {
+            descriptor.duplicateResourceKey?.let { recordAmbiguousResourceLocked(it) }
+            quarantineUnboundKeysLocked(descriptor)
+            return StateResolution(
+                state = null,
+                denialReason = InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
+                used = maxUsedLocked(descriptor),
+            )
+        }
+
+        // Step 3: Record duplicate resourceId ambiguity regardless of nativeEditorId presence.
         val dupKey = descriptor.duplicateResourceKey
         if (dupKey != null) {
             recordAmbiguousResourceLocked(dupKey)
         }
-        val primaryKey = descriptor.primaryKey ?: return StateResolution(
-            state = null,
-            denialReason = InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
-            used = maxUsedLocked(descriptor),
-        )
+        val primaryKey = descriptor.primaryKey ?: run {
+            quarantineUnboundKeysLocked(descriptor)
+            return StateResolution(
+                state = null,
+                denialReason = InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
+                used = maxUsedLocked(descriptor),
+            )
+        }
 
-        // Step 3: Prevent bypassing a previously tracked state via duplicate resourceId (R4 A1).
+        // Step 4: Prevent bypassing a previously tracked state via duplicate resourceId (R4 A1).
         if (dupKey != null) {
             val dupState = keyToState[dupKey]
             if (dupState != null) {
                 if (dupState.unknownLocked) {
+                    quarantineUnboundKeysLocked(descriptor)
+                    if (keyToState[primaryKey] == null) recordUnknownAliasLocked(primaryKey)
                     return StateResolution(null, InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED, dupState.used)
                 }
                 val primaryState = keyToState[primaryKey]
+                if (primaryState != null && primaryState !== dupState) {
+                    quarantineStateLocked(primaryState)
+                    quarantineStateLocked(dupState)
+                    quarantineKeyLocked(primaryKey)
+                    quarantineKeyLocked(dupKey)
+                    return StateResolution(
+                        null,
+                        InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
+                        maxOf(primaryState.used, dupState.used),
+                    )
+                }
                 if (dupState.boundNativeKey == primaryKey) {
-                    if (primaryState != null && primaryState !== dupState) {
-                        return StateResolution(
-                            null,
-                            InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
-                            maxOf(primaryState.used, dupState.used),
-                        )
-                    }
-                    if (dupState.anchorWindowId != null && dupState.anchorWindowId != descriptor.windowId) {
-                        dupState.windowContinuityBroken = true
+                    if (dupState.quarantined || dupState.continuityBroken ||
+                        dupState.anchorContinuity != descriptor.continuityAnchor) {
+                        dupState.continuityBroken = true
+                        quarantineUnboundKeysLocked(descriptor)
+                        return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, dupState.used)
                     }
                     keyToState[primaryKey] = dupState
                     return StateResolution(dupState, null, dupState.used)
                 }
+                quarantineUnboundKeysLocked(descriptor)
                 return StateResolution(
                     null,
                     InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
@@ -241,102 +319,141 @@ internal class InitialProofRenewalLedger(
             }
         }
 
-        // Step 4: Ambiguous resource ledger & overflow fail-closed (R4 A1).
+        // Step 5: Ambiguous resource ledger & overflow fail-closed (R4 A1).
         val uniqueAliasKey = descriptor.uniqueAliasKey
         if (ambiguousResourceOverflow) {
             if (isResourceKey(primaryKey)) {
+                quarantineUnboundKeysLocked(descriptor)
                 return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, maxUsedLocked(descriptor))
             }
             if (uniqueAliasKey != null) {
                 val statePrimary = keyToState[primaryKey]
-                    ?: return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, maxUsedLocked(descriptor))
                 val stateAlias = keyToState[uniqueAliasKey]
-                if (stateAlias != null && stateAlias !== statePrimary) {
+                if (statePrimary != null && stateAlias != null && stateAlias !== statePrimary) {
+                    quarantineStateLocked(statePrimary)
+                    quarantineStateLocked(stateAlias)
+                    quarantineKeyLocked(primaryKey)
+                    quarantineKeyLocked(uniqueAliasKey)
                     return StateResolution(
                         null,
                         InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
                         maxOf(statePrimary.used, stateAlias.used),
                     )
                 }
+                if (statePrimary == null) {
+                    quarantineUnboundKeysLocked(descriptor)
+                    return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, maxUsedLocked(descriptor))
+                }
                 if (statePrimary.boundResourceKey != null && statePrimary.boundResourceKey != uniqueAliasKey) {
+                    recordAmbiguousResourceLocked(uniqueAliasKey)
+                    quarantineUnboundKeysLocked(descriptor)
                     return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, statePrimary.used)
                 }
-                if (statePrimary.anchorWindowId != null && statePrimary.anchorWindowId != descriptor.windowId) {
-                    statePrimary.windowContinuityBroken = true
+                if (statePrimary.quarantined || statePrimary.continuityBroken ||
+                    statePrimary.anchorContinuity != descriptor.continuityAnchor) {
+                    statePrimary.continuityBroken = true
+                    quarantineUnboundKeysLocked(descriptor)
+                    return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, statePrimary.used)
                 }
                 return StateResolution(statePrimary, null, statePrimary.used)
             }
         }
 
         if (primaryKey in ambiguousResourceKeys) {
+            quarantineUnboundKeysLocked(descriptor)
             return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, maxUsedLocked(descriptor))
         }
         if (uniqueAliasKey != null && uniqueAliasKey in ambiguousResourceKeys) {
             val statePrimary = keyToState[primaryKey]
             val stateAlias = keyToState[uniqueAliasKey]
-            if (stateAlias != null && stateAlias !== statePrimary) {
+            if (statePrimary != null && stateAlias != null && stateAlias !== statePrimary) {
+                quarantineStateLocked(statePrimary)
+                quarantineStateLocked(stateAlias)
+                quarantineKeyLocked(primaryKey)
+                quarantineKeyLocked(uniqueAliasKey)
                 return StateResolution(
                     null,
                     InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
-                    maxOf(statePrimary?.used ?: 0, stateAlias.used),
+                    maxOf(statePrimary.used, stateAlias.used),
                 )
             }
+            if (stateAlias != null && stateAlias !== statePrimary) {
+                quarantineUnboundKeysLocked(descriptor)
+                return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, stateAlias.used)
+            }
             if (statePrimary == null) {
+                quarantineUnboundKeysLocked(descriptor)
                 return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, maxUsedLocked(descriptor))
             }
             if (statePrimary.boundResourceKey != null && statePrimary.boundResourceKey != uniqueAliasKey) {
+                recordAmbiguousResourceLocked(uniqueAliasKey)
+                quarantineUnboundKeysLocked(descriptor)
                 return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, statePrimary.used)
             }
-            if (statePrimary.anchorWindowId != null && statePrimary.anchorWindowId != descriptor.windowId) {
-                statePrimary.windowContinuityBroken = true
+            if (statePrimary.quarantined || statePrimary.continuityBroken ||
+                statePrimary.anchorContinuity != descriptor.continuityAnchor) {
+                statePrimary.continuityBroken = true
+                quarantineUnboundKeysLocked(descriptor)
+                return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, statePrimary.used)
             }
             return StateResolution(statePrimary, null, statePrimary.used)
         }
 
-        // Step 5: Normal key / unique alias resolution, conflict checks, and window continuity (R4 A2).
+        // Step 6: Normal key / unique alias resolution, conflict quarantine, and continuity check.
         val statePrimary = keyToState[primaryKey]
         val cleanUniqueAlias = uniqueAliasKey?.takeIf { it !in ambiguousResourceKeys && !ambiguousResourceOverflow }
         val stateAlias = cleanUniqueAlias?.let { keyToState[it] }
 
-        // Conflict 1: Both keys already map to two distinct GoalStates -> never merge.
+        // Conflict 1 (2-state conflict): Both keys already map to two distinct GoalStates ->
+        // never merge; quarantine BOTH states and ALL bound keys.
         if (statePrimary != null && stateAlias != null && statePrimary !== stateAlias) {
+            quarantineStateLocked(statePrimary)
+            quarantineStateLocked(stateAlias)
+            quarantineKeyLocked(primaryKey)
+            quarantineKeyLocked(cleanUniqueAlias)
             return StateResolution(
                 null,
                 InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
                 maxOf(statePrimary.used, stateAlias.used),
             )
         }
-        // Conflict 2: Alias state is already bound to a different native key.
+        // Conflict 2 (Single new-key conflict X1+Y -> X2+Y): Alias state already bound to different native key.
+        // Quarantine unbound X2 only so healthy X1+Y remains intact.
         if (stateAlias != null && stateAlias.boundNativeKey != null && stateAlias.boundNativeKey != primaryKey) {
+            quarantineUnboundKeysLocked(descriptor)
             return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, stateAlias.used)
         }
-        // Conflict 3: Primary state is already bound to a different resource key.
+        // Conflict 3 (Single new-key conflict X+Y -> X+Z): Primary state already bound to different resource key.
+        // Record Z ambiguous & quarantine unbound Z only so healthy X+Y remains intact.
         if (statePrimary != null && statePrimary.boundResourceKey != null &&
             cleanUniqueAlias != null && statePrimary.boundResourceKey != cleanUniqueAlias) {
+            recordAmbiguousResourceLocked(cleanUniqueAlias)
+            quarantineUnboundKeysLocked(descriptor)
             return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, statePrimary.used)
         }
 
         val existingState = statePrimary ?: stateAlias
         if (existingState != null) {
+            if (existingState.quarantined) {
+                quarantineUnboundKeysLocked(descriptor)
+                return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, existingState.used)
+            }
+            // Enforce continuity anchor consistently across ALL existing-state re-entries (claim & reserveOrReject).
+            if (existingState.continuityBroken || existingState.anchorContinuity != descriptor.continuityAnchor) {
+                existingState.continuityBroken = true
+                quarantineUnboundKeysLocked(descriptor)
+                return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, existingState.used)
+            }
             val bindingNewNativeToResource = statePrimary == null && stateAlias != null
             val bindingNewResourceToNative = statePrimary != null && cleanUniqueAlias != null && existingState.boundResourceKey == null
-            if (bindingNewNativeToResource || bindingNewResourceToNative) {
-                if (existingState.windowContinuityBroken ||
-                    existingState.anchorWindowId == null ||
-                    existingState.anchorWindowId != descriptor.windowId) {
-                    return StateResolution(null, InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, existingState.used)
-                }
-                // Persist confirmed alias binding immediately (R4 A3: survives subsequent cap denial).
-                if (bindingNewNativeToResource) {
-                    existingState.boundNativeKey = primaryKey
-                    keyToState[primaryKey] = existingState
-                }
-                if (bindingNewResourceToNative) {
-                    existingState.boundResourceKey = cleanUniqueAlias
-                    keyToState[cleanUniqueAlias] = existingState
-                }
-            } else if (existingState.anchorWindowId != null && existingState.anchorWindowId != descriptor.windowId) {
-                existingState.windowContinuityBroken = true
+            // Persist confirmed alias binding immediately (R4 A3: survives subsequent cap denial).
+            if (bindingNewNativeToResource) {
+                existingState.boundNativeKey = primaryKey
+                keyToState[primaryKey] = existingState
+            }
+            if (bindingNewResourceToNative) {
+                existingState.boundResourceKey = cleanUniqueAlias
+                keyToState[cleanUniqueAlias] = existingState
             }
             return StateResolution(existingState, null, existingState.used)
         }
@@ -345,7 +462,7 @@ internal class InitialProofRenewalLedger(
         if (trackedStates.size >= maxTrackedGoals) {
             return StateResolution(null, InitialProofRenewalDenialReason.LEDGER_CAPACITY_EXHAUSTED, 0)
         }
-        val created = GoalState(anchorWindowId = descriptor.windowId)
+        val created = GoalState(anchorContinuity = descriptor.continuityAnchor)
         trackedStates.add(created)
         keyToState[primaryKey] = created
         if (isResourceKey(primaryKey)) {
@@ -368,7 +485,7 @@ internal class InitialProofRenewalLedger(
         }
     }
 
-    /** Pure read-only lookup: never mutates maps, bindings, or window continuity flags. */
+    /** Pure read-only lookup: never mutates maps, bindings, quarantine, or continuity flags. */
     fun usedFor(descriptor: EditorIdentityDescriptor): Int = synchronized(lock) {
         maxUsedLocked(descriptor)
     }
@@ -405,9 +522,44 @@ internal class InitialProofRenewalLedger(
     fun isAnonymousUnknownLocked(scope: AnonymousEditorScope): Boolean = isScopeUnknownLocked(null, null, scope)
 
     /**
+     * Unified admission gate for pure-anonymous `reuse_key_map = true` fresh-proof requests
+     * (`primaryKey == null && duplicateResourceKey == null`). Checks UNKNOWN lock and
+     * quarantine/ambiguity overflow under [lock] while preserving `p1a_12` anonymous operation.
+     */
+    fun admitAnonymousFresh(descriptor: EditorIdentityDescriptor): InitialProofRenewalReserve = synchronized(lock) {
+        if (isScopeUnknownLockedLocked(descriptor)) {
+            quarantineUnboundKeysLocked(descriptor)
+            descriptor.primaryKey?.takeIf { keyToState[it] == null }?.let { recordUnknownAliasLocked(it) }
+            return InitialProofRenewalReserve(
+                allowed = false,
+                denialReason = InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED,
+                used = maxUsedLocked(descriptor),
+                handle = null,
+            )
+        }
+        if (quarantineOverflow || ambiguousResourceOverflow ||
+            descriptor.primaryKey != null || descriptor.duplicateResourceKey != null) {
+            descriptor.duplicateResourceKey?.let { recordAmbiguousResourceLocked(it) }
+            quarantineUnboundKeysLocked(descriptor)
+            return InitialProofRenewalReserve(
+                allowed = false,
+                denialReason = InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT,
+                used = maxUsedLocked(descriptor),
+                handle = null,
+            )
+        }
+        InitialProofRenewalReserve(
+            allowed = true,
+            denialReason = null,
+            used = 0,
+            handle = null,
+        )
+    }
+
+    /**
      * Pre-submission capacity reservation for `reuse_key_map = true` sequences (including fresh-proof
      * sequences with zero renewals). Shares [resolveOrCreateStateLocked] with [claim] so conflict,
-     * UNKNOWN, and capacity verdicts are 100% consistent.
+     * quarantine, continuity, UNKNOWN, and capacity verdicts are 100% consistent.
      */
     fun reserveOrReject(descriptor: EditorIdentityDescriptor): InitialProofRenewalReserve = synchronized(lock) {
         val resolved = resolveOrCreateStateLocked(descriptor)
@@ -421,7 +573,7 @@ internal class InitialProofRenewalLedger(
             allowed = true,
             denialReason = null,
             used = state.used,
-            handle = GoalLedgerHandle(state),
+            handle = GoalLedgerHandle(state, descriptor.continuityAnchor, descriptor.duplicateResourceKey),
         )
     }
 
@@ -440,8 +592,8 @@ internal class InitialProofRenewalLedger(
     ).allowed
 
     /**
-     * Atomically resolves/binds canonical [GoalState], checks UNKNOWN lock, ambiguity/conflict,
-     * capacity cap (`<= 64`, 0 eviction), goal cap (`maxRenewals`), and per-checkpoint cap (`1`).
+     * Atomically resolves/binds canonical [GoalState], checks UNKNOWN lock, quarantine, ambiguity,
+     * continuity, capacity cap (`<= 64`, 0 eviction), goal cap (`maxRenewals`), and per-checkpoint cap (`1`).
      * Concurrent claims for the same editor (even across `native:X` and unique `resource:Y`)
      * admit at most one caller. Claims are never refunded on subsequent failure.
      */
@@ -488,7 +640,7 @@ internal class InitialProofRenewalLedger(
             denialReason = null,
             used = state.used,
             max = maxRenewals,
-            handle = GoalLedgerHandle(state),
+            handle = GoalLedgerHandle(state, descriptor.continuityAnchor, descriptor.duplicateResourceKey),
         )
     }
 
@@ -508,21 +660,82 @@ internal class InitialProofRenewalLedger(
         editor,
     )
 
-    /** Advances checkpoint ordinal ONLY on the exact [GoalState] pinned by [handle] (R4 A3). */
+    /**
+     * Re-verifies every mid-sequence re-observed frame (post-renewal `newer` and mid-loop
+     * recovery/follow-up frames) against the admitted handle before any OS submission.
+     * Detects unique->duplicate `resourceId` transitions, identity swaps, quarantine/UNKNOWN locks,
+     * and continuity drift. Returns `null` when valid, or the exact fail-closed denial reason.
+     */
+    fun verifyAdmittedContinuation(
+        handle: GoalLedgerHandle?,
+        freshIdentity: EditorIdentityDescriptor?,
+    ): InitialProofRenewalDenialReason? = synchronized(lock) {
+        if (freshIdentity == null) {
+            return InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+        }
+        if (isScopeUnknownLockedLocked(freshIdentity)) {
+            quarantineUnboundKeysLocked(freshIdentity)
+            freshIdentity.primaryKey?.takeIf { keyToState[it] == null }?.let { recordUnknownAliasLocked(it) }
+            return InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED
+        }
+        val dupKey = freshIdentity.duplicateResourceKey
+        if (dupKey != null) {
+            val unchangedNativeDuplicateSibling = handle != null &&
+                handle.admittedDuplicateResourceKey == dupKey &&
+                freshIdentity.primaryKey != null &&
+                freshIdentity.primaryKey == handle.state.boundNativeKey &&
+                handle.state.boundResourceKey == null &&
+                keyToState[dupKey] == null &&
+                !quarantineOverflow &&
+                dupKey !in quarantinedKeys
+            if (!unchangedNativeDuplicateSibling) {
+                recordAmbiguousResourceLocked(dupKey)
+                quarantineUnboundKeysLocked(freshIdentity)
+                return InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+            }
+        }
+        if (handle == null) {
+            if (quarantineOverflow || ambiguousResourceOverflow || freshIdentity.primaryKey != null) {
+                quarantineUnboundKeysLocked(freshIdentity)
+                return InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+            }
+            return null
+        }
+        if (freshIdentity.primaryKey == null) {
+            return InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+        }
+        val resolved = resolveOrCreateStateLocked(freshIdentity)
+        val state = resolved.state
+            ?: return resolved.denialReason ?: InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+        if (state !== handle.state ||
+            state.unknownLocked ||
+            state.quarantined ||
+            state.continuityBroken ||
+            state.anchorContinuity != freshIdentity.continuityAnchor ||
+            handle.continuityAnchor != state.anchorContinuity) {
+            if (state === handle.state && state.anchorContinuity != freshIdentity.continuityAnchor) {
+                state.continuityBroken = true
+            }
+            quarantineUnboundKeysLocked(freshIdentity)
+            return if (state.unknownLocked) {
+                InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED
+            } else {
+                InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT
+            }
+        }
+        null
+    }
+
+    /**
+     * Advances checkpoint ordinal ONLY on the exact healthy, continuity-verified [GoalState]
+     * pinned by [handle]. Key-only progress recording is intentionally unsupported.
+     */
     fun recordConfirmedProgress(handle: GoalLedgerHandle?, confirmedKeysDelta: Int) {
         if (handle == null || confirmedKeysDelta <= 0) return
         synchronized(lock) {
-            if (!handle.state.unknownLocked) {
-                handle.state.confirmedKeyOrdinal += confirmedKeysDelta
-            }
-        }
-    }
-
-    fun recordConfirmedProgress(goal: GoalEditorKey, confirmedKeysDelta: Int) {
-        if (confirmedKeysDelta <= 0) return
-        synchronized(lock) {
-            val state = keyToState[goal] ?: return
-            if (!state.unknownLocked) {
+            val state = handle.state
+            if (!state.unknownLocked && !state.quarantined && !state.continuityBroken &&
+                handle.continuityAnchor == state.anchorContinuity) {
                 state.confirmedKeyOrdinal += confirmedKeysDelta
             }
         }
@@ -568,7 +781,7 @@ internal class InitialProofRenewalLedger(
                     admittedHandle.state.unknownLocked = true
                     recordUnknownAliasLocked(primaryKey)
                 } else if (trackedStates.size < maxTrackedGoals) {
-                    val locked = GoalState(anchorWindowId = descriptor.windowId).apply {
+                    val locked = GoalState(anchorContinuity = descriptor.continuityAnchor).apply {
                         unknownLocked = true
                         if (isResourceKey(primaryKey)) boundResourceKey = primaryKey else boundNativeKey = primaryKey
                     }
@@ -640,6 +853,22 @@ internal class InitialProofRenewalLedger(
         const val MAX_GOAL_INITIAL_PROOF_RENEWALS = 12
         const val MAX_TRACKED_GOALS = 64
 
+        internal fun computeContinuityAnchor(
+            windowId: Int,
+            editorBounds: String,
+            windowContext: String,
+            configurationRevision: Long,
+        ): String {
+            val parts = listOf(
+                "editor_continuity",
+                windowId.toString(),
+                editorBounds,
+                windowContext,
+                configurationRevision.toString(),
+            )
+            return operationHash(parts.joinToString("|") { "${it.length}:$it" })
+        }
+
         fun resolveEditorIdentity(frame: ControlFrame): EditorIdentityDescriptor? {
             if (frame.reason != null || frame.truncated || frame.navigationOnly) return null
             if (frame.packageName.isBlank()) return null
@@ -690,6 +919,12 @@ internal class InitialProofRenewalLedger(
                     editorClassName = editor.className,
                 ),
                 windowId = frame.windowId,
+                continuityAnchor = computeContinuityAnchor(
+                    windowId = frame.windowId,
+                    editorBounds = editor.bounds,
+                    windowContext = frame.windowContext,
+                    configurationRevision = frame.configurationRevision,
+                ),
             )
         }
 

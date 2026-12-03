@@ -409,7 +409,8 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertEquals(InitialProofRenewalLedger.MAX_TRACKED_GOALS, sharedLedger.trackedGoalCount())
 
         // Verify A (checkpoint_cap), B (unknownLocked), and C (goal_cap=12) are ALL still enforced!
-        val checkA = sharedLedger.claim(editorAKey, h1.editor)
+        val editorAIdentity = InitialProofRenewalLedger.resolveEditorIdentity(h1.capture())!!
+        val checkA = sharedLedger.claim(editorAIdentity, h1.editor)
         assertFalse(checkA.allowed)
         assertEquals(InitialProofRenewalDenialReason.CHECKPOINT_CAP, checkA.denialReason)
 
@@ -1527,6 +1528,637 @@ class OptionBInitialProofAndDiagnosticsTest {
             assertEquals(JsonPrimitive(1), failedCapture.data["initial_proof_renewal_budget_used"])
             assertEquals(1, sharedLedger.trackedGoalCount())
         }
+    }
+
+    // === Matrix Test 1 (Invariants 2 & 4): X+Y -> X+Z -> Z alone & X2+dup Z -> X2 alone blocked; X1+Y -> X2+Y -> X2 alone blocked; healthy states survive ===
+    @Test fun p1a_25_quarantineTransitiveAndSoloKeyBypassBlockedWhileHealthyStateSurvives() = runBlocking {
+        // Part A: X+Y -> X+Z -> Z alone -> X2+dup Z -> X2 alone all blocked, while healthy X+Y still works!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hXY = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x", resourceId = "com.android.chrome:id/mat_y")
+            }
+            val (o1, v1, s1) = hXY.observeSequence("가 ")
+            hXY.nowMs += 12_000L
+            assertTrue(hXY.runSequence("가 ", null, o1, v1, s1).success)
+            assertEquals(1, sharedLedger.trackedGoalCount())
+
+            // X + Z conflicts with bound X+Y -> quarantines Z (and records Z ambiguous), leaves X+Y healthy
+            val hXZ = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x", resourceId = "com.android.chrome:id/mat_z")
+            }
+            val (o2, v2, s2) = hXZ.observeSequence("가 ")
+            val resXZ = hXZ.runSequence("가 ", null, o2, v2, s2)
+            assertFalse(resXZ.success)
+            assertEquals("editor_identity_conflict", resXZ.summary)
+            assertTrue(hXZ.touched.isEmpty())
+
+            // Z alone MUST fail closed (quarantined)
+            val hZ = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/mat_z")
+            }
+            val (o3, v3, s3) = hZ.observeSequence("가 ")
+            val resZ = hZ.runSequence("가 ", null, o3, v3, s3)
+            assertFalse(resZ.success)
+            assertEquals("editor_identity_conflict", resZ.summary)
+            assertTrue(hZ.touched.isEmpty())
+
+            // X2 + dup Z hits quarantined Z -> transitively quarantines unbound X2 in the same lock!
+            val dupZ = ControlNode(
+                id = 2, text = "", resourceId = "com.android.chrome:id/mat_z",
+                className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val hX2DupZ = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x2", resourceId = "com.android.chrome:id/mat_z")
+                extraNodes = listOf(dupZ)
+            }
+            val (o4, v4, s4) = hX2DupZ.observeSequence("가 ")
+            val resX2DupZ = hX2DupZ.runSequence("가 ", null, o4, v4, s4)
+            assertFalse(resX2DupZ.success)
+            assertEquals("editor_identity_conflict", resX2DupZ.summary)
+            assertTrue(hX2DupZ.touched.isEmpty())
+
+            // X2 alone MUST ALSO be permanently blocked (transitively quarantined!)
+            val hX2 = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x2", resourceId = "")
+            }
+            val (o5, v5, s5) = hX2.observeSequence("가 ")
+            val resX2 = hX2.runSequence("가 ", null, o5, v5, s5)
+            assertFalse(resX2.success)
+            assertEquals("editor_identity_conflict", resX2.summary)
+            assertTrue(hX2.touched.isEmpty())
+
+            // Meanwhile healthy X+Y continues cleanly on its next checkpoint!
+            hXY.editor = hXY.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
+            val (o6, v6, s6) = hXY.observeSequence("가 ")
+            hXY.nowMs += 12_000L
+            val okXY = hXY.runSequence("가 ", null, o6, v6, s6)
+            assertTrue("healthy X+Y must survive single new-key conflicts: ${okXY.summary}", okXY.success)
+            assertEquals(JsonPrimitive(2), okXY.data["initial_proof_renewal_budget_used"])
+        }
+
+        // Part B: X1+Y -> X2+Y -> X2 alone blocked, while healthy X1+Y still works!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val hX1Y = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x1", resourceId = "com.android.chrome:id/mat_y2")
+            }
+            val (o1, v1, s1) = hX1Y.observeSequence("가 ")
+            hX1Y.nowMs += 12_000L
+            assertTrue(hX1Y.runSequence("가 ", null, o1, v1, s1).success)
+
+            val hX2Y = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x2b", resourceId = "com.android.chrome:id/mat_y2")
+            }
+            val (o2, v2, s2) = hX2Y.observeSequence("가 ")
+            val resX2Y = hX2Y.runSequence("가 ", null, o2, v2, s2)
+            assertFalse(resX2Y.success)
+            assertEquals("editor_identity_conflict", resX2Y.summary)
+            assertTrue(hX2Y.touched.isEmpty())
+
+            val hX2Alone = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "mat-x2b", resourceId = "")
+            }
+            val (o3, v3, s3) = hX2Alone.observeSequence("가 ")
+            val resX2Alone = hX2Alone.runSequence("가 ", null, o3, v3, s3)
+            assertFalse(resX2Alone.success)
+            assertEquals("editor_identity_conflict", resX2Alone.summary)
+            assertTrue(hX2Alone.touched.isEmpty())
+
+            // Healthy X1+Y still works!
+            hX1Y.editor = hX1Y.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
+            val (o4, v4, s4) = hX1Y.observeSequence("가 ")
+            hX1Y.nowMs += 12_000L
+            val okX1Y = hX1Y.runSequence("가 ", null, o4, v4, s4)
+            assertTrue("healthy X1+Y must survive X2+Y conflict: ${okX1Y.summary}", okX1Y.success)
+            assertEquals(JsonPrimitive(2), okX1Y.data["initial_proof_renewal_budget_used"])
+        }
+    }
+
+    // === Matrix Test 2 (Invariant 2): 2-state conflict (X alone + Y alone -> X+Y) quarantines ALL bound keys of BOTH states ===
+    @Test fun p1a_26_twoStateConflictQuarantinesAllBoundKeysOfBothStates() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val hX = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "two-x", resourceId = "")
+        }
+        val (o1, v1, s1) = hX.observeSequence("가 ")
+        assertTrue(hX.runSequence("가 ", null, o1, v1, s1).success)
+
+        val hY = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/two_y")
+        }
+        val (o2, v2, s2) = hY.observeSequence("가 ")
+        assertTrue(hY.runSequence("가 ", null, o2, v2, s2).success)
+        assertEquals(2, sharedLedger.trackedGoalCount())
+
+        // Combining two separately tracked states -> 2-state conflict quarantines BOTH states + ALL bound keys!
+        val hBoth = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "two-x", resourceId = "com.android.chrome:id/two_y")
+        }
+        val (o3, v3, s3) = hBoth.observeSequence("가 ")
+        val conflict = hBoth.runSequence("가 ", null, o3, v3, s3)
+        assertFalse(conflict.success)
+        assertEquals("editor_identity_conflict", conflict.summary)
+        assertTrue(hBoth.touched.isEmpty())
+
+        // Both X alone AND Y alone MUST now be quarantined and blocked (0 dispatch)!
+        val hXAfter = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "two-x", resourceId = "")
+        }
+        val (o4, v4, s4) = hXAfter.observeSequence("가 ")
+        val blockedX = hXAfter.runSequence("가 ", null, o4, v4, s4)
+        assertFalse(blockedX.success)
+        assertEquals("editor_identity_conflict", blockedX.summary)
+        assertTrue(hXAfter.touched.isEmpty())
+
+        val hYAfter = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/two_y")
+        }
+        val (o5, v5, s5) = hYAfter.observeSequence("가 ")
+        val blockedY = hYAfter.runSequence("가 ", null, o5, v5, s5)
+        assertFalse(blockedY.success)
+        assertEquals("editor_identity_conflict", blockedY.summary)
+        assertTrue(hYAfter.touched.isEmpty())
+    }
+
+    // === Matrix Test 3 (Invariant 3): X1+Y UNKNOWN -> X2+Y returns UNKNOWN_OUTCOME_LOCKED AND quarantines/locks X2 -> X2 alone blocked ===
+    @Test fun p1a_27_unknownScopeQuarantinesAndLocksConflictingNewKeySimultaneously() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val hX1Y = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "unk-x1", resourceId = "com.android.chrome:id/unk_y")
+            forceUnknownOnPerform = true
+        }
+        val (o1, v1, s1) = hX1Y.observeSequence("가 ")
+        val unkRes = hX1Y.runSequence("가 ", null, o1, v1, s1)
+        assertFalse(unkRes.success)
+        assertEquals(true, unkRes.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals(1, hX1Y.touched.size)
+
+        // X2+Y arrives on UNKNOWN-locked Y -> MUST return UNKNOWN_OUTCOME_LOCKED AND lock/quarantine X2!
+        val hX2Y = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "unk-x2", resourceId = "com.android.chrome:id/unk_y")
+        }
+        val (o2, v2, s2) = hX2Y.observeSequence("가 ")
+        val capturesBefore2 = hX2Y.visualCaptures
+        hX2Y.nowMs += 12_000L
+        val blockedX2Y = hX2Y.runSequence("가 ", null, o2, v2, s2)
+        assertFalse(blockedX2Y.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedX2Y.summary)
+        assertEquals("unknown_outcome_locked", blockedX2Y.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capturesBefore2, hX2Y.visualCaptures)
+        assertTrue(hX2Y.touched.isEmpty())
+
+        // Subsequent X2 ALONE (fresh & expired) MUST be blocked (0 renewal, 0 dispatch)!
+        val hX2Alone = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "unk-x2", resourceId = "")
+        }
+        val (o3, v3, s3) = hX2Alone.observeSequence("가 ")
+        val blockedX2Fresh = hX2Alone.runSequence("가 ", null, o3, v3, s3)
+        assertFalse(blockedX2Fresh.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedX2Fresh.summary)
+        assertEquals("unknown_outcome_locked", blockedX2Fresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertTrue(hX2Alone.touched.isEmpty())
+
+        val (o4, v4, s4) = hX2Alone.observeSequence("가 ")
+        val capturesBefore4 = hX2Alone.visualCaptures
+        hX2Alone.nowMs += 12_000L
+        val blockedX2Expired = hX2Alone.runSequence("가 ", null, o4, v4, s4)
+        assertFalse(blockedX2Expired.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedX2Expired.summary)
+        assertEquals(capturesBefore4, hX2Alone.visualCaptures)
+        assertTrue(hX2Alone.touched.isEmpty())
+    }
+
+    // === Matrix Test 4 (Invariant 4): Window A/B/A (10->20->10) & same-window bounds/windowContext/configurationRevision replacement ===
+    @Test fun p1a_28_windowAbaAndSameWindowEditorReplacementEnforceContinuityWithoutOrdinalPollution() = runBlocking {
+        // Part A: Window A -> Window B -> Window A (10 -> 20 -> 10) breaks continuity permanently,
+        //         preserves used & checkpoints, and prevents ordinal pollution on a stale handle!
+        run {
+            val ledger = InitialProofRenewalLedger()
+            val hA = Harness(ledger = ledger).apply {
+                windowId = 10
+                editor = editor.copy(nativeEditorId = "aba-x", resourceId = "com.android.chrome:id/aba_y")
+            }
+            val frameA = hA.capture()
+            val editorA = checkNotNull(frameA.inputTarget)
+            val idA = InitialProofRenewalLedger.resolveEditorIdentity(frameA)!!
+            val claimA = ledger.claim(idA, editorA)
+            assertTrue(claimA.allowed)
+            assertEquals(1, claimA.used)
+            val staleHandle = checkNotNull(claimA.handle)
+
+            // Same key appears in Window B (windowId = 20) -> BOTH claim and reserveOrReject fail closed!
+            val hB = Harness(ledger = ledger).apply {
+                windowId = 20
+                editor = editor.copy(nativeEditorId = "aba-x", resourceId = "com.android.chrome:id/aba_y")
+            }
+            val frameB = hB.capture()
+            val editorB = checkNotNull(frameB.inputTarget)
+            val idB = InitialProofRenewalLedger.resolveEditorIdentity(frameB)!!
+            val claimB = ledger.claim(idB, editorB)
+            assertFalse(claimB.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, claimB.denialReason)
+            assertEquals(1, claimB.used) // existing used preserved!
+
+            val reserveB = ledger.reserveOrReject(idB)
+            assertFalse(reserveB.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, reserveB.denialReason)
+
+            // Returning to Window A (windowId = 10) after continuity broke MUST STILL fail closed!
+            val claimAReturn = ledger.claim(idA, editorA)
+            assertFalse(claimAReturn.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, claimAReturn.denialReason)
+            assertEquals(1, claimAReturn.used)
+
+            val reserveAReturn = ledger.reserveOrReject(idA)
+            assertFalse(reserveAReturn.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, reserveAReturn.denialReason)
+
+            // Stale handle MUST NOT advance confirmedKeyOrdinal once continuityBroken is set!
+            val ordinalBefore = staleHandle.state.confirmedKeyOrdinal
+            ledger.recordConfirmedProgress(staleHandle, 5)
+            assertEquals(ordinalBefore, staleHandle.state.confirmedKeyOrdinal)
+
+            // Existing UNKNOWN lock on broken-continuity state still takes highest precedence!
+            ledger.markUnknown(idA, staleHandle)
+            val claimAfterUnk = ledger.claim(idA, editorA)
+            assertFalse(claimAfterUnk.allowed)
+            assertEquals(InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED, claimAfterUnk.denialReason)
+        }
+
+        // Part B: Same windowId=10 editor replacement via bounds / windowContext / configurationRevision change
+        val replacements = listOf<Pair<String, Harness.() -> Unit>>(
+            "bounds_changed" to { editor = editor.copy(bounds = "10 20 500 120") },
+            "window_context_changed" to { windowContext = "replaced-window-context" },
+            "configuration_revision_changed" to { configurationRevision = 2L },
+        )
+        for ((name, mutate) in replacements) {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h1 = Harness(ledger = sharedLedger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = "rep-$name",
+                    resourceId = "com.android.chrome:id/rep_$name",
+                    bounds = "0 0 400 80",
+                )
+            }
+            val (o1, v1, s1) = h1.observeSequence("가 ")
+            h1.nowMs += 12_000L
+            assertTrue("initial $name must succeed", h1.runSequence("가 ", null, o1, v1, s1).success)
+
+            val h2 = Harness(ledger = sharedLedger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = "rep-$name",
+                    resourceId = "com.android.chrome:id/rep_$name",
+                    bounds = "0 0 400 80",
+                )
+                mutate()
+            }
+            // Fresh proof (reserveOrReject) -> EDITOR_IDENTITY_CONFLICT, 0 dispatch
+            val (o2, v2, s2) = h2.observeSequence("가 ")
+            val resFresh = h2.runSequence("가 ", null, o2, v2, s2)
+            assertFalse("fresh $name must fail", resFresh.success)
+            assertEquals("editor_identity_conflict", resFresh.summary)
+            assertTrue(h2.touched.isEmpty())
+
+            // Expired proof (claim) -> EDITOR_IDENTITY_CONFLICT, 0 capture, 0 dispatch
+            val (o3, v3, s3) = h2.observeSequence("가 ")
+            val capBefore = h2.visualCaptures
+            h2.nowMs += 12_000L
+            val resExpired = h2.runSequence("가 ", null, o3, v3, s3)
+            assertFalse("expired $name must fail", resExpired.success)
+            assertEquals("editor_identity_conflict", resExpired.summary)
+            assertEquals(capBefore, h2.visualCaptures)
+            assertTrue(h2.touched.isEmpty())
+        }
+    }
+
+    // === Matrix Test 5 (Invariants 3 & 5): Duplicate resourceId + native=null fresh/expired symmetry & pure-anonymous overflow gate ===
+    @Test fun p1a_29_duplicateResourceAnonymousFreshAndExpiredSymmetricAndPureAnonymousOverflowGate() = runBlocking {
+        // Part A: Duplicate resourceId + nativeEditorId == null (reuseMaps=true): BOTH fresh AND expired fail closed with 0 OS dispatch!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val dupSibling = ControlNode(
+                id = 2, text = "", resourceId = "com.android.chrome:id/sym_dup",
+                className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/sym_dup")
+                extraNodes = listOf(dupSibling)
+            }
+            // Fresh proof -> EDITOR_IDENTITY_CONFLICT (0 OS dispatch)
+            val (oFresh, vFresh, sFresh) = h.observeSequence("가 ")
+            val resFresh = h.runSequence("가 ", null, oFresh, vFresh, sFresh)
+            assertFalse(resFresh.success)
+            assertEquals("editor_identity_conflict", resFresh.summary)
+            assertEquals("editor_identity_conflict", resFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(false, resFresh.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h.touched.isEmpty())
+
+            // Expired proof -> EDITOR_IDENTITY_CONFLICT (0 recapture, 0 OS dispatch)
+            val (oExp, vExp, sExp) = h.observeSequence("가 ")
+            val capBefore = h.visualCaptures
+            h.nowMs += 12_000L
+            val resExp = h.runSequence("가 ", null, oExp, vExp, sExp)
+            assertFalse(resExp.success)
+            assertEquals("editor_identity_conflict", resExp.summary)
+            assertEquals("editor_identity_conflict", resExp.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(capBefore, h.visualCaptures)
+            assertTrue(h.touched.isEmpty())
+        }
+
+        // Part B: Pure anonymous (native=null, resourceId="") fresh-proof succeeds normally,
+        //         and fails closed on ambiguousResourceOverflow OR quarantineOverflow!
+        run {
+            val normalLedger = InitialProofRenewalLedger()
+            val hOk = Harness(ledger = normalLedger).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (oOk, vOk, sOk) = hOk.observeSequence("가 ")
+            val resOk = hOk.runSequence("가 ", null, oOk, vOk, sOk)
+            assertTrue("pure anonymous normal fresh-proof must succeed: ${resOk.summary}", resOk.success)
+            assertEquals(3, hOk.touched.size)
+
+            // Trip ambiguousResourceOverflow with maxTrackedGoals = 2
+            val ambOverflowLedger = InitialProofRenewalLedger(maxTrackedGoals = 2)
+            val anonScope = InitialProofRenewalLedger.AnonymousEditorScope(
+                "com.android.chrome", "com.android.chrome", "android.widget.EditText",
+            )
+            for (i in 1..3) {
+                val dupKey = InitialProofRenewalLedger.GoalEditorKey(
+                    "com.android.chrome", "com.android.chrome", "resource:com.android.chrome:id/ov_$i", "android.widget.EditText",
+                )
+                ambOverflowLedger.recordObservedAmbiguity(
+                    InitialProofRenewalLedger.EditorIdentityDescriptor(null, null, dupKey, anonScope, windowId = 10),
+                )
+            }
+            val hAmbBlocked = Harness(ledger = ambOverflowLedger).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (oAmb, vAmb, sAmb) = hAmbBlocked.observeSequence("가 ")
+            val resAmb = hAmbBlocked.runSequence("가 ", null, oAmb, vAmb, sAmb)
+            assertFalse(resAmb.success)
+            assertEquals("editor_identity_conflict", resAmb.summary)
+            assertEquals("editor_identity_conflict", resAmb.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertTrue(hAmbBlocked.touched.isEmpty())
+
+            // Trip quarantineOverflow with maxTrackedGoals = 2
+            val quarOverflowLedger = InitialProofRenewalLedger(maxTrackedGoals = 2)
+            val baseX = InitialProofRenewalLedger.GoalEditorKey(
+                "com.android.chrome", "com.android.chrome", "native:q-base", "android.widget.EditText",
+            )
+            val baseY = InitialProofRenewalLedger.GoalEditorKey(
+                "com.android.chrome", "com.android.chrome", "resource:com.android.chrome:id/q_y", "android.widget.EditText",
+            )
+            assertTrue(
+                quarOverflowLedger.reserveOrReject(
+                    InitialProofRenewalLedger.EditorIdentityDescriptor(baseX, baseY, null, anonScope, windowId = 10),
+                ).allowed,
+            )
+            for (i in 1..3) {
+                val badZ = InitialProofRenewalLedger.GoalEditorKey(
+                    "com.android.chrome", "com.android.chrome", "resource:com.android.chrome:id/q_z_$i", "android.widget.EditText",
+                )
+                assertFalse(
+                    quarOverflowLedger.reserveOrReject(
+                        InitialProofRenewalLedger.EditorIdentityDescriptor(baseX, badZ, null, anonScope, windowId = 10),
+                    ).allowed,
+                )
+            }
+            val hQuarBlocked = Harness(ledger = quarOverflowLedger).apply {
+                editor = editor.copy(nativeEditorId = null, resourceId = "")
+            }
+            val (oQuar, vQuar, sQuar) = hQuarBlocked.observeSequence("가 ")
+            val resQuar = hQuarBlocked.runSequence("가 ", null, oQuar, vQuar, sQuar)
+            assertFalse(resQuar.success)
+            assertEquals("editor_identity_conflict", resQuar.summary)
+            assertEquals("editor_identity_conflict", resQuar.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertTrue(hQuarBlocked.touched.isEmpty())
+        }
+    }
+
+    // === Matrix Test 6 (Invariant 6): verifyAdmittedContinuation blocks unique->duplicate Y on newer AND mid-loop recovery observe ===
+    @Test fun p1a_30_midSequenceVerifyAdmittedContinuationBlocksUniqueToDuplicateOnNewerAndRecoveryObserve() = runBlocking {
+        // Case A: Expired renewal observe() returns `newer` where Y transitioned unique -> duplicate ->
+        //         verifyAdmittedContinuation blocks immediately (0 OS dispatch, 0 refund)!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "cont-x1", resourceId = "com.android.chrome:id/cont_y1")
+            }
+            val (o1, v1, s1) = h.observeSequence("가 ")
+            h.nowMs += 12_000L
+            h.onNextCapture = {
+                h.extraNodes = listOf(
+                    ControlNode(
+                        id = 2, text = "", resourceId = "com.android.chrome:id/cont_y1",
+                        className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                        enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+                    ),
+                )
+            }
+            val res = h.runSequence("가 ", null, o1, v1, s1)
+            assertFalse(res.success)
+            assertEquals("editor_identity_conflict", res.summary)
+            assertEquals("editor_identity_conflict", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(1), res.data["initial_proof_renewal_budget_used"]) // 0 refund!
+            assertEquals(false, res.data["action_attempted"]?.jsonPrimitive?.boolean)
+            assertTrue(h.touched.isEmpty())
+        }
+
+        // Case B: Mid-loop pre-touch recovery observe() returns a frame where Y transitioned unique -> duplicate ->
+        //         verifyAdmittedContinuation blocks immediately (0 additional OS dispatch, 0 refund)!
+        run {
+            val sharedLedger = InitialProofRenewalLedger()
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "cont-x2", resourceId = "com.android.chrome:id/cont_y2")
+            }
+            val (o1, v1, s1) = h.observeSequence("가 ")
+            // Trigger 1 pre-touch display refusal on key 1 so the main loop executes recovery observe(),
+            // and mutate the frame right before that recovery capture so Y becomes duplicate!
+            h.forceRuntimeDisplayRefusalCount = 1
+            h.onBeforePerform = {
+                h.onBeforePerform = null
+                h.onNextCapture = {
+                    h.extraNodes = listOf(
+                        ControlNode(
+                            id = 2, text = "", resourceId = "com.android.chrome:id/cont_y2",
+                            className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                            enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+                        ),
+                    )
+                }
+            }
+            val res = h.runSequence("가 ", null, o1, v1, s1)
+            assertFalse(res.success)
+            assertEquals("editor_identity_conflict", res.summary)
+            assertEquals("editor_identity_conflict", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+            assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertTrue("zero OS dispatches allowed after mid-loop unique->duplicate transition", h.touched.isEmpty())
+        }
+    }
+
+    // === Matrix Test 7 (Invariant 7): Strict single-pass parser rejects malformed JSON types BEFORE claim() (0 slot/ambiguity/capture/dispatch) ===
+    @Test fun p1a_31_strictSinglePassParserRejectsMalformedTypesBeforeLedgerClaim() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+
+        suspend fun assertMalformedRejected(
+            caseName: String,
+            expectedSummary: String,
+            expireProof: Boolean,
+            buildInput: (Harness, String, String, JsonArray) -> JsonObject,
+        ) {
+            val h = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(
+                    nativeEditorId = "parser-$caseName-$expireProof",
+                    resourceId = "com.android.chrome:id/parser_${caseName}_$expireProof",
+                )
+            }
+            val (obsId, visId, steps) = h.observeSequence("가 ")
+            val capturesBefore = h.visualCaptures
+            if (expireProof) h.nowMs += 12_000L
+            val res = h.control.visualKeySequence(buildInput(h, obsId, visId, steps))
+            assertFalse("$caseName (expired=$expireProof) must fail", res.success)
+            assertEquals("$caseName (expired=$expireProof) summary", expectedSummary, res.summary)
+            assertEquals("$caseName (expired=$expireProof) 0 recapture", capturesBefore, h.visualCaptures)
+            assertEquals("$caseName (expired=$expireProof) 0 dispatch", 0, h.touched.size)
+            assertEquals("$caseName (expired=$expireProof) 0 ledger slots", 0, sharedLedger.trackedGoalCount())
+            assertEquals("$caseName (expired=$expireProof) 0 ambiguity", 0, sharedLedger.trackedAmbiguousResourceCount())
+            assertEquals("$caseName (expired=$expireProof) 0 quarantine", 0, sharedLedger.trackedQuarantinedKeyCount())
+        }
+
+        for (expired in listOf(false, true)) {
+            // 1) Non-string expected_prefix: integer 123
+            assertMalformedRejected("prefix_int", "keyboard_sequence_prefix_unverified", expired) { h, o, v, s ->
+                buildJsonObject {
+                    put("session_id", h.active.id); put("observation_id", o); put("visual_id", v)
+                    put("visual_target_confirmed", true); put("reuse_key_map", true)
+                    put("expected_prefix", 123); put("text", "가 "); put("steps", s)
+                }
+            }
+            // 2) Non-string expected_prefix: boolean true
+            assertMalformedRejected("prefix_bool", "keyboard_sequence_prefix_unverified", expired) { h, o, v, s ->
+                buildJsonObject {
+                    put("session_id", h.active.id); put("observation_id", o); put("visual_id", v)
+                    put("visual_target_confirmed", true); put("reuse_key_map", true)
+                    put("expected_prefix", true); put("text", "가 "); put("steps", s)
+                }
+            }
+            // 3) String "true" for reuse_key_map (must NOT fallback to false!)
+            assertMalformedRejected("reuse_str", "keyboard_sequence_step_invalid", expired) { h, o, v, s ->
+                buildJsonObject {
+                    put("session_id", h.active.id); put("observation_id", o); put("visual_id", v)
+                    put("visual_target_confirmed", true); put("reuse_key_map", "true")
+                    put("text", "가 "); put("steps", s)
+                }
+            }
+            // 4) String "true" for visual_target_confirmed -> image_not_confirmed
+            assertMalformedRejected("confirmed_str", "image_not_confirmed", expired) { h, o, v, s ->
+                buildJsonObject {
+                    put("session_id", h.active.id); put("observation_id", o); put("visual_id", v)
+                    put("visual_target_confirmed", "true"); put("reuse_key_map", true)
+                    put("text", "가 "); put("steps", s)
+                }
+            }
+            // 5) String "123" for steps[0].node_id -> keyboard_sequence_step_invalid
+            assertMalformedRejected("node_id_str", "keyboard_sequence_step_invalid", expired) { h, o, v, s ->
+                val badStep0 = buildJsonObject {
+                    put("label", s[0].jsonObject["label"]!!)
+                    put("node_id", s[0].jsonObject["node_id"]!!.jsonPrimitive.int.toString())
+                    put("image_rect", s[0].jsonObject["image_rect"]!!)
+                }
+                buildJsonObject {
+                    put("session_id", h.active.id); put("observation_id", o); put("visual_id", v)
+                    put("visual_target_confirmed", true); put("reuse_key_map", true)
+                    put("text", "가 "); put("steps", JsonArray(listOf(badStep0, s[1], s[2])))
+                }
+            }
+        }
+    }
+
+    // === Matrix Test 8 (Invariant 7): Invalid session / stale observation / bad visual_id with duplicate resourceId NEVER pollutes ledger ===
+    @Test fun p1a_32_untrustedSessionOrObservationWithDuplicateResourceNeverPollutesLedger() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val dupKey = InitialProofRenewalLedger.GoalEditorKey(
+            "com.android.chrome", "com.android.chrome",
+            "resource:com.android.chrome:id/untrusted_dup", "android.widget.EditText",
+        )
+        val dupSibling = ControlNode(
+            id = 2, text = "", resourceId = "com.android.chrome:id/untrusted_dup",
+            className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+            enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+        )
+        val h = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/untrusted_dup")
+            extraNodes = listOf(dupSibling)
+        }
+        // 1) Wrong session_id
+        val (o1, v1, s1) = h.observeSequence("가 ")
+        val badSession = h.control.visualKeySequence(buildJsonObject {
+            put("session_id", "wrong-session-id")
+            put("observation_id", o1)
+            put("visual_id", v1)
+            put("visual_target_confirmed", true)
+            put("reuse_key_map", true)
+            put("text", "가 ")
+            put("steps", s1)
+        })
+        assertFalse(badSession.success)
+        assertEquals("explicit_active_session_required", badSession.summary)
+
+        // 2) Stale observation_id
+        val (o2, v2, s2) = h.observeSequence("가 ")
+        val badObs = h.control.visualKeySequence(buildJsonObject {
+            put("session_id", h.active.id)
+            put("observation_id", "stale-obs-id")
+            put("visual_id", v2)
+            put("visual_target_confirmed", true)
+            put("reuse_key_map", true)
+            put("text", "가 ")
+            put("steps", s2)
+        })
+        assertFalse(badObs.success)
+        assertEquals("stale_observation", badObs.summary)
+
+        // 3) Mismatched visual_id
+        val (o3, _, s3) = h.observeSequence("가 ")
+        val badVis = h.control.visualKeySequence(buildJsonObject {
+            put("session_id", h.active.id)
+            put("observation_id", o3)
+            put("visual_id", "wrong-visual-id")
+            put("visual_target_confirmed", true)
+            put("reuse_key_map", true)
+            put("text", "가 ")
+            put("steps", s3)
+        })
+        assertFalse(badVis.success)
+        assertEquals("keyboard_visual_proof_unavailable", badVis.summary)
+
+        // 4) Non-string expected_prefix on trusted session with duplicate resourceId
+        val (o4, v4, s4) = h.observeSequence("가 ")
+        val badPrefix = h.control.visualKeySequence(buildJsonObject {
+            put("session_id", h.active.id)
+            put("observation_id", o4)
+            put("visual_id", v4)
+            put("visual_target_confirmed", true)
+            put("reuse_key_map", true)
+            put("expected_prefix", 42)
+            put("text", "가 ")
+            put("steps", s4)
+        })
+        assertFalse(badPrefix.success)
+        assertEquals("keyboard_sequence_prefix_unverified", badPrefix.summary)
+
+        // Verify ZERO pollution across ALL ledger structures!
+        assertEquals(0, sharedLedger.trackedGoalCount())
+        assertEquals(0, sharedLedger.trackedAmbiguousResourceCount())
+        assertEquals(0, sharedLedger.trackedQuarantinedKeyCount())
+        assertFalse(sharedLedger.isResourceKeyAmbiguous(dupKey))
+        assertFalse(sharedLedger.isKeyQuarantined(dupKey))
+        assertTrue(h.touched.isEmpty())
     }
 
     // === P1-② (R4): In-flight perform() exception / CancellationException locks UNKNOWN across new observe & new session ===
