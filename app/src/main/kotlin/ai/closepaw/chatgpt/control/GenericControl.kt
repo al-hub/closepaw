@@ -2446,12 +2446,13 @@ internal class GenericControl(
         // Single strict lock order: ControlSession -> ImageRevocationAuthority -> InitialProofRenewalLedger.
         // Critical section performs ONLY pure, short in-memory ordinal advancement (no I/O, OS calls,
         // session transitions, allowed()/port.session() lookups, or external callbacks).
+        val needsProgressCommit = parsedRequest.reuseMaps && admittedLedgerHandle != null && confirmed > 0
         val committedProgress: Boolean? = session.commitIfCurrentActive(activeToken) {
             ai.closepaw.security.ImageRevocationAuthority.commitIfEpochCurrent(consent) {
-                if (parsedRequest.reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
+                if (needsProgressCommit) {
                     initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed)
                 } else {
-                    false
+                    true
                 }
             }
         }
@@ -2459,6 +2460,21 @@ internal class GenericControl(
             keyboardCheckpoint = null
             current = null
             return stop(authorityRevokedReason(), unknown = true)
+        }
+        if (!committedProgress) {
+            keyboardCheckpoint = null
+            current = null
+            val ledgerLocked = editorIdentity?.let { initialProofRenewalLedger.isScopeUnknownLocked(it) } == true
+            initialProofRenewalBudgetReason = if (ledgerLocked) {
+                InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED.code
+            } else {
+                InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT.code
+            }
+            admittedLedgerHandle = null
+            return stop(
+                if (ledgerLocked) "keyboard_goal_unknown_locked" else "editor_identity_conflict",
+                unknown = ledgerLocked,
+            )
         }
         return OperationResult(summary = "Exact bounded visual keyboard sequence confirmed.",
             data = buildJsonObject {

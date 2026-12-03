@@ -3,6 +3,7 @@ package ai.closepaw.chatgpt.control
 import ai.closepaw.model.ScreenImage
 import ai.closepaw.model.ScreenImageSource
 import ai.closepaw.security.ImageRevocationAuthority
+import java.lang.management.ManagementFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -27,6 +28,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -2543,14 +2545,34 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, recheck.denialReason)
     }
 
-    private fun awaitThreadBlocked(thread: Thread, timeoutMs: Long = 5_000L) {
+    private fun awaitThreadBlockedOnMonitor(
+        thread: Thread,
+        expectedMonitor: Any,
+        expectedOwnerId: Long,
+        timeoutMs: Long = 5_000L,
+    ) {
+        val mxBean = ManagementFactory.getThreadMXBean()
+        val expectedHash = System.identityHashCode(expectedMonitor)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (System.nanoTime() < deadline) {
-            if (thread.state == Thread.State.BLOCKED) return
-            assertTrue("thread ${thread.name} terminated before reaching BLOCKED", thread.isAlive)
+            @Suppress("DEPRECATION")
+            val info = mxBean.getThreadInfo(thread.id)
+            if (info != null &&
+                info.threadState == Thread.State.BLOCKED &&
+                info.lockInfo?.identityHashCode == expectedHash &&
+                info.lockOwnerId == expectedOwnerId) {
+                return
+            }
+            assertTrue("thread ${thread.name} terminated before blocking on expected monitor", thread.isAlive)
             Thread.sleep(1L)
         }
-        assertEquals("thread ${thread.name} did not reach BLOCKED within ${timeoutMs}ms", Thread.State.BLOCKED, thread.state)
+        @Suppress("DEPRECATION")
+        val info = mxBean.getThreadInfo(thread.id)
+        fail(
+            "thread ${thread.name} did not block on expected monitor within ${timeoutMs}ms " +
+                "(state=${info?.threadState}, lockHash=${info?.lockInfo?.identityHashCode}, expectedHash=$expectedHash, " +
+                "lockOwnerId=${info?.lockOwnerId}, expectedOwnerId=$expectedOwnerId)",
+        )
     }
 
     private fun buildPostPublishHookedControl(
@@ -2593,6 +2615,7 @@ class OptionBInitialProofAndDiagnosticsTest {
 
     // === Linearized Commit Test 1: Success control + capture-time revoke + deterministic latch Revoke-first ===
     @Test fun p1a_39_finalFrameConsentRevocationAndRevokeFirstLinearizationWithLatch() = runBlocking {
+        val workerThreads = mutableListOf<Thread>()
         ImageRevocationAuthority.grantConsent()
         try {
             // Control: normal reuse_key_map=true sequence advances real ledger confirmedKeyOrdinal == 3
@@ -2648,7 +2671,7 @@ class OptionBInitialProofAndDiagnosticsTest {
             }
 
             // Case B (Revoke-first via deterministic latches): pause commit thread after publish(finalFrame)
-            // outside all monitors -> complete revokeConsent() on separate thread -> resume commit!
+            // outside all monitors -> complete revokeConsent() on separate daemon thread -> resume commit!
             run {
                 ImageRevocationAuthority.grantConsent()
                 val ledger = InitialProofRenewalLedger()
@@ -2671,11 +2694,13 @@ class OptionBInitialProofAndDiagnosticsTest {
                     } catch (t: Throwable) {
                         errorRef.set(t)
                     }
-                }, "commit-revoke-first")
+                }, "commit-revoke-first").apply { isDaemon = true }
+                workerThreads += commitThread
                 commitThread.start()
                 assertTrue("commit thread did not reach pre-commit boundary", reachedPreCommit.await(5, TimeUnit.SECONDS))
 
-                val revokerThread = Thread({ ImageRevocationAuthority.revokeConsent() }, "revoker-first")
+                val revokerThread = Thread({ ImageRevocationAuthority.revokeConsent() }, "revoker-first").apply { isDaemon = true }
+                workerThreads += revokerThread
                 revokerThread.start()
                 revokerThread.join(5_000L)
                 assertFalse("revoker thread hung", revokerThread.isAlive)
@@ -2730,13 +2755,16 @@ class OptionBInitialProofAndDiagnosticsTest {
                 assertEquals(touchBefore, h.touched.size)
             }
         } finally {
-            ImageRevocationAuthority.grantConsent()
+            if (workerThreads.none { it.isAlive }) {
+                ImageRevocationAuthority.grantConsent()
+            }
         }
         Unit
     }
 
-    // === Linearized Commit Test 2: Commit-first proving real monitor contention (Ledger & ImageRevocationAuthority) with 0 deadlock ===
+    // === Linearized Commit Test 2: Commit-first proving exact monitor & owner contention (Ledger & ImageRevocationAuthority) ===
     @Test fun p1a_40_commitFirstProvesRealLedgerAndConsentMonitorContentionWithZeroDeadlock() = runBlocking {
+        val workerThreads = mutableListOf<Thread>()
         ImageRevocationAuthority.grantConsent()
         try {
             val ledger = InitialProofRenewalLedger()
@@ -2745,10 +2773,9 @@ class OptionBInitialProofAndDiagnosticsTest {
             }
             val reachedPreCommit = CountDownLatch(1)
             val ledgerLocked = CountDownLatch(1)
-            val releaseLedgerLock = CountDownLatch(1)
             val ctrl = buildPostPublishHookedControl(h) {
                 reachedPreCommit.countDown()
-                // Wait outside all monitors until test thread holds the real ledger lock,
+                // Wait outside all monitors until test thread holds the real ledger monitor,
                 // then proceed straight into ControlSession -> ImageRevocationAuthority -> Ledger.
                 assertTrue("ledgerLocked timed out", ledgerLocked.await(5, TimeUnit.SECONDS))
             }
@@ -2763,46 +2790,33 @@ class OptionBInitialProofAndDiagnosticsTest {
                 } catch (t: Throwable) {
                     commitError.set(t)
                 }
-            }, "commit-first-thread")
+            }, "commit-first-thread").apply { isDaemon = true }
+            workerThreads += commitThread
             commitThread.start()
             assertTrue("commit thread did not reach pre-commit", reachedPreCommit.await(5, TimeUnit.SECONDS))
 
-            // Hold real ledger lock from a separate thread so commitThread blocks inside recordConfirmedProgress
-            // while holding BOTH ControlSession and ImageRevocationAuthority monitors!
-            val lockError = AtomicReference<Throwable>()
-            val ledgerHolder = Thread({
-                try {
-                    ledger.withLedgerLockForTesting {
-                        ledgerLocked.countDown()
-                        assertTrue("releaseLedgerLock timed out", releaseLedgerLock.await(5, TimeUnit.SECONDS))
-                    }
-                } catch (t: Throwable) {
-                    lockError.set(t)
-                }
-            }, "ledger-lock-holder")
-            ledgerHolder.start()
-            assertTrue("ledger lock was not acquired", ledgerLocked.await(5, TimeUnit.SECONDS))
-            awaitThreadBlocked(commitThread, 5_000L)
-
-            // Start concurrent revokeConsent() -> MUST block on ImageRevocationAuthority monitor held by commitThread!
-            val revokerStarted = CountDownLatch(1)
             val revokerThread = Thread({
-                revokerStarted.countDown()
                 ImageRevocationAuthority.revokeConsent()
-            }, "consent-revoker-contender")
-            revokerThread.start()
-            assertTrue(revokerStarted.await(5, TimeUnit.SECONDS))
-            awaitThreadBlocked(revokerThread, 5_000L)
+            }, "consent-revoker-contender").apply { isDaemon = true }
+            workerThreads += revokerThread
 
-            // Release ledger lock -> BOTH threads complete within timeout (0 deadlock)!
-            releaseLedgerLock.countDown()
-            ledgerHolder.join(5_000L)
+            // Test thread directly acquires the real ledger monitor so:
+            // 1) commitThread blocks on ledger.ledgerMonitorForTesting (owner == test thread)
+            // 2) revokerThread blocks on ImageRevocationAuthority (owner == commitThread)
+            ledger.withLedgerLockForTesting {
+                @Suppress("DEPRECATION")
+                val testThreadId = Thread.currentThread().id
+                ledgerLocked.countDown()
+                awaitThreadBlockedOnMonitor(commitThread, ledger.ledgerMonitorForTesting, testThreadId, 5_000L)
+                revokerThread.start()
+                @Suppress("DEPRECATION")
+                awaitThreadBlockedOnMonitor(revokerThread, ImageRevocationAuthority, commitThread.id, 5_000L)
+            }
+
             commitThread.join(5_000L)
             revokerThread.join(5_000L)
-            assertFalse("ledgerHolder hung", ledgerHolder.isAlive)
             assertFalse("commitThread hung (deadlock!)", commitThread.isAlive)
             assertFalse("revokerThread hung (deadlock!)", revokerThread.isAlive)
-            assertNull("ledgerHolder threw: ${lockError.get()}", lockError.get())
             assertNull("commitThread threw: ${commitError.get()}", commitError.get())
 
             val res = checkNotNull(commitResult.get())
@@ -2812,13 +2826,16 @@ class OptionBInitialProofAndDiagnosticsTest {
             assertEquals(3, ledger.confirmedKeyOrdinalForTesting(id.primaryKey!!))
             assertFalse("commit-first must not UNKNOWN-lock ledger", ledger.isScopeUnknownLocked(id))
         } finally {
-            ImageRevocationAuthority.grantConsent()
+            if (workerThreads.none { it.isAlive }) {
+                ImageRevocationAuthority.grantConsent()
+            }
         }
         Unit
     }
 
-    // === Linearized Commit Test 3: Session pause() & end() both Pause/End-first and Commit-first with real monitor contention ===
+    // === Linearized Commit Test 3: Session pause() & end() both Pause/End-first and Commit-first with exact monitor ownership ===
     @Test fun p1a_41_sessionPauseAndEndBothLinearizationOrdersWithRealMonitorContention() = runBlocking {
+        val workerThreads = mutableListOf<Thread>()
         ImageRevocationAuthority.grantConsent()
         try {
             val transitions: List<Pair<String, (ControlSession) -> Unit>> = listOf(
@@ -2849,11 +2866,13 @@ class OptionBInitialProofAndDiagnosticsTest {
                         } catch (t: Throwable) {
                             errRef.set(t)
                         }
-                    }, "commit-$name-first")
+                    }, "commit-$name-first").apply { isDaemon = true }
+                    workerThreads += commitThread
                     commitThread.start()
                     assertTrue(reachedPreCommit.await(5, TimeUnit.SECONDS))
 
-                    val transitionThread = Thread({ transition(h.active) }, "session-$name-first")
+                    val transitionThread = Thread({ transition(h.active) }, "session-$name-first").apply { isDaemon = true }
+                    workerThreads += transitionThread
                     transitionThread.start()
                     transitionThread.join(5_000L)
                     assertFalse(transitionThread.isAlive)
@@ -2876,7 +2895,7 @@ class OptionBInitialProofAndDiagnosticsTest {
                     assertTrue(ledger.isKeyQuarantined(aliasKey))
                 }
 
-                // Sub-case 2: Commit-first while session.pause()/end() blocks on real ControlSession monitor!
+                // Sub-case 2: Commit-first while session.pause()/end() blocks on h.active (ControlSession monitor owned by commitThread)!
                 run {
                     ImageRevocationAuthority.grantConsent()
                     val ledger = InitialProofRenewalLedger()
@@ -2885,7 +2904,6 @@ class OptionBInitialProofAndDiagnosticsTest {
                     }
                     val reachedPreCommit = CountDownLatch(1)
                     val ledgerLocked = CountDownLatch(1)
-                    val releaseLedgerLock = CountDownLatch(1)
                     val ctrl = buildPostPublishHookedControl(h) {
                         reachedPreCommit.countDown()
                         assertTrue("ledgerLocked timed out ($name)", ledgerLocked.await(5, TimeUnit.SECONDS))
@@ -2901,42 +2919,30 @@ class OptionBInitialProofAndDiagnosticsTest {
                         } catch (t: Throwable) {
                             errRef.set(t)
                         }
-                    }, "commit-$name-after")
+                    }, "commit-$name-after").apply { isDaemon = true }
+                    workerThreads += commitThread
                     commitThread.start()
                     assertTrue(reachedPreCommit.await(5, TimeUnit.SECONDS))
 
-                    val lockErr = AtomicReference<Throwable>()
-                    val ledgerHolder = Thread({
-                        try {
-                            ledger.withLedgerLockForTesting {
-                                ledgerLocked.countDown()
-                                assertTrue(releaseLedgerLock.await(5, TimeUnit.SECONDS))
-                            }
-                        } catch (t: Throwable) {
-                            lockErr.set(t)
-                        }
-                    }, "ledger-holder-$name")
-                    ledgerHolder.start()
-                    assertTrue(ledgerLocked.await(5, TimeUnit.SECONDS))
-                    awaitThreadBlocked(commitThread, 5_000L)
-
-                    val transitionStarted = CountDownLatch(1)
                     val transitionThread = Thread({
-                        transitionStarted.countDown()
                         transition(h.active)
-                    }, "session-$name-contender")
-                    transitionThread.start()
-                    assertTrue(transitionStarted.await(5, TimeUnit.SECONDS))
-                    awaitThreadBlocked(transitionThread, 5_000L)
+                    }, "session-$name-contender").apply { isDaemon = true }
+                    workerThreads += transitionThread
 
-                    releaseLedgerLock.countDown()
-                    ledgerHolder.join(5_000L)
+                    ledger.withLedgerLockForTesting {
+                        @Suppress("DEPRECATION")
+                        val testThreadId = Thread.currentThread().id
+                        ledgerLocked.countDown()
+                        awaitThreadBlockedOnMonitor(commitThread, ledger.ledgerMonitorForTesting, testThreadId, 5_000L)
+                        transitionThread.start()
+                        @Suppress("DEPRECATION")
+                        awaitThreadBlockedOnMonitor(transitionThread, h.active, commitThread.id, 5_000L)
+                    }
+
                     commitThread.join(5_000L)
                     transitionThread.join(5_000L)
-                    assertFalse(ledgerHolder.isAlive)
                     assertFalse(commitThread.isAlive)
                     assertFalse(transitionThread.isAlive)
-                    assertNull(lockErr.get())
                     assertNull(errRef.get())
 
                     val res = checkNotNull(resultRef.get())
@@ -2948,13 +2954,16 @@ class OptionBInitialProofAndDiagnosticsTest {
                 }
             }
         } finally {
-            ImageRevocationAuthority.grantConsent()
+            if (workerThreads.none { it.isAlive }) {
+                ImageRevocationAuthority.grantConsent()
+            }
         }
         Unit
     }
 
     // === Linearized Commit Test 4: Simultaneous CyclicBarrier(2) race across revokeConsent / pause / end ===
     @Test fun p1a_42_cyclicBarrierSimultaneousRacesOnlyAllowLegalLinearizationsWithZeroDeadlock() = runBlocking {
+        val workerThreads = mutableListOf<Thread>()
         ImageRevocationAuthority.grantConsent()
         try {
             val racers: List<Pair<String, (ControlSession) -> Unit>> = listOf(
@@ -2989,7 +2998,7 @@ class OptionBInitialProofAndDiagnosticsTest {
                         } catch (t: Throwable) {
                             commitErr.set(t)
                         }
-                    }, "barrier-commit-$racerName-$round")
+                    }, "barrier-commit-$racerName-$round").apply { isDaemon = true }
                     val racerThread = Thread({
                         try {
                             barrier.await(5, TimeUnit.SECONDS)
@@ -2997,7 +3006,9 @@ class OptionBInitialProofAndDiagnosticsTest {
                         } catch (t: Throwable) {
                             racerErr.set(t)
                         }
-                    }, "barrier-racer-$racerName-$round")
+                    }, "barrier-racer-$racerName-$round").apply { isDaemon = true }
+                    workerThreads += commitThread
+                    workerThreads += racerThread
 
                     commitThread.start()
                     racerThread.start()
@@ -3030,6 +3041,117 @@ class OptionBInitialProofAndDiagnosticsTest {
                         assertTrue("racer-first alias quarantined ($racerName#$round)", ledger.isKeyQuarantined(aliasKey))
                     }
                 }
+            }
+        } finally {
+            if (workerThreads.none { it.isAlive }) {
+                ImageRevocationAuthority.grantConsent()
+            }
+        }
+        Unit
+    }
+
+    // === Copilot P2: Valid session & consent but ledger state already locked/corrupted before commit -> fail closed (0 false success) ===
+    @Test fun p1a_43_preCommitLedgerLockOrCorruptionFailsClosedWithZeroFalseSuccess() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            // Sub-case A: State externally marked UNKNOWN right before commit -> keyboard_goal_unknown_locked, outcome_unknown=true, ordinal=0
+            run {
+                val ledger = InitialProofRenewalLedger()
+                val h = Harness(ledger = ledger).apply {
+                    editor = editor.copy(nativeEditorId = "precommit-unk-x", resourceId = "com.android.chrome:id/precommit_unk_y")
+                }
+                val initialId = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                val ctrl = buildPostPublishHookedControl(h) {
+                    ledger.markUnknown(initialId)
+                }
+                val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                h.nowMs += 12_000L
+                val res = h.runSequence("가 ", null, o, v, s, targetControl = ctrl)
+                assertFalse("locked ledger before commit must fail closed", res.success)
+                assertEquals("keyboard_goal_unknown_locked", res.summary)
+                assertEquals("unknown_outcome_locked", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+                assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                assertEquals(0, ledger.confirmedKeyOrdinalForTesting(checkNotNull(initialId.primaryKey)))
+            }
+
+            // Sub-case B: State continuity externally broken (window B mismatch) right before commit -> editor_identity_conflict, outcome_unknown=false, ordinal=0
+            run {
+                val ledger = InitialProofRenewalLedger()
+                val h = Harness(ledger = ledger).apply {
+                    windowId = 10
+                    editor = editor.copy(nativeEditorId = "precommit-brk-x", resourceId = "com.android.chrome:id/precommit_brk_y")
+                }
+                val initialId = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                val competingWindowB = initialId.copy(
+                    windowId = 20,
+                    continuityAnchor = InitialProofRenewalLedger.computeContinuityAnchor(20, 20, "", "verified-window", 1L),
+                )
+                val ctrl = buildPostPublishHookedControl(h) {
+                    assertFalse(ledger.reserveOrReject(competingWindowB).allowed)
+                }
+                val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                h.nowMs += 12_000L
+                val res = h.runSequence("가 ", null, o, v, s, targetControl = ctrl)
+                assertFalse("continuity-broken ledger before commit must fail closed", res.success)
+                assertEquals("editor_identity_conflict", res.summary)
+                assertEquals("editor_identity_conflict", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+                assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                assertEquals(0, ledger.confirmedKeyOrdinalForTesting(checkNotNull(initialId.primaryKey)))
+            }
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
+    // === Codex P2 #1: 35 distinct UNKNOWN native+resource pairs do NOT trip quarantineOverflow; 36th healthy editor succeeds ===
+    @Test fun p1a_44_thirtyFiveUnknownEditorPairsDoNotTriggerQuarantineOverflowForHealthyEditor() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val sharedLedger = InitialProofRenewalLedger()
+            val unknownPairs = mutableListOf<Pair<String, String>>()
+            for (i in 1..35) {
+                val nativeId = "unk-pair-native-$i"
+                val resId = "com.android.chrome:id/unk_pair_res_$i"
+                unknownPairs += nativeId to resId
+                val h = Harness(ledger = sharedLedger).apply {
+                    editor = editor.copy(nativeEditorId = nativeId, resourceId = resId)
+                    forceUnknownOnPerform = true
+                }
+                val (o, v, s) = h.observeSequence("가 ")
+                val res = h.runSequence("가 ", null, o, v, s)
+                assertFalse("pair $i must fail UNKNOWN", res.success)
+                assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            }
+            assertEquals(35, sharedLedger.trackedGoalCount())
+            assertEquals("normal UNKNOWN must not saturate global quarantinedKeys", 0, sharedLedger.trackedQuarantinedKeyCount())
+
+            // 36th unrelated healthy native+resource editor MUST succeed cleanly (no premature quarantineOverflow)!
+            val h36 = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "healthy-pair-36", resourceId = "com.android.chrome:id/healthy_res_36")
+            }
+            val (o36, v36, s36) = h36.observeSequence("가 ")
+            h36.nowMs += 12_000L
+            val ok36 = h36.runSequence("가 ", null, o36, v36, s36)
+            assertTrue("36th unrelated healthy editor must succeed: ${ok36.summary}", ok36.success)
+            assertEquals(3, h36.touched.size)
+            assertEquals(36, sharedLedger.trackedGoalCount())
+
+            // All 35 UNKNOWN editors remain blocked with UNKNOWN_OUTCOME_LOCKED via BOTH native and resource keys!
+            for ((nativeId, resId) in unknownPairs) {
+                val nativeOnlyFrame = Harness(ledger = sharedLedger).apply {
+                    editor = editor.copy(nativeEditorId = nativeId, resourceId = "")
+                }.capture()
+                val resOnlyFrame = Harness(ledger = sharedLedger).apply {
+                    editor = editor.copy(nativeEditorId = null, resourceId = resId)
+                }.capture()
+                val nativeRes = sharedLedger.reserveOrReject(InitialProofRenewalLedger.resolveEditorIdentity(nativeOnlyFrame)!!)
+                assertFalse("native $nativeId must stay locked", nativeRes.allowed)
+                assertEquals(InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED, nativeRes.denialReason)
+
+                val resourceRes = sharedLedger.reserveOrReject(InitialProofRenewalLedger.resolveEditorIdentity(resOnlyFrame)!!)
+                assertFalse("resource $resId must stay locked", resourceRes.allowed)
+                assertEquals(InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED, resourceRes.denialReason)
             }
         } finally {
             ImageRevocationAuthority.grantConsent()

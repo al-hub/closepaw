@@ -521,6 +521,8 @@ internal class InitialProofRenewalLedger(
         keyToState[goal]?.confirmedKeyOrdinal ?: 0
     }
 
+    internal val ledgerMonitorForTesting: Any get() = lock
+
     internal fun <T> withLedgerLockForTesting(block: () -> T): T = synchronized(lock) {
         block()
     }
@@ -867,7 +869,7 @@ internal class InitialProofRenewalLedger(
         synchronized(lock) {
             admittedHandle?.state?.let {
                 it.unknownLocked = true
-                quarantineStateLocked(it)
+                it.quarantined = true
             }
             if (descriptor == null) {
                 if (admittedHandle == null) anonymousOverflowUnknownLocked = true
@@ -878,9 +880,8 @@ internal class InitialProofRenewalLedger(
                 recordAmbiguousResourceLocked(dupKey)
                 keyToState[dupKey]?.let {
                     it.unknownLocked = true
-                    quarantineStateLocked(it)
+                    it.quarantined = true
                 }
-                quarantineKeyLocked(dupKey)
                 recordUnknownAliasLocked(dupKey)
             }
             val primaryKey = descriptor.primaryKey
@@ -888,31 +889,28 @@ internal class InitialProofRenewalLedger(
                 val existingPrimary = keyToState[primaryKey]
                 if (existingPrimary != null) {
                     existingPrimary.unknownLocked = true
-                    quarantineStateLocked(existingPrimary)
+                    existingPrimary.quarantined = true
                 } else if (admittedHandle != null) {
                     admittedHandle.state.unknownLocked = true
-                    quarantineStateLocked(admittedHandle.state)
-                    quarantineKeyLocked(primaryKey)
+                    admittedHandle.state.quarantined = true
                     recordUnknownAliasLocked(primaryKey)
                 } else if (trackedStates.size < maxTrackedGoals) {
                     val locked = GoalState(anchorContinuity = descriptor.continuityAnchor).apply {
                         unknownLocked = true
+                        quarantined = true
                         if (isResourceKey(primaryKey)) boundResourceKey = primaryKey else boundNativeKey = primaryKey
                     }
                     trackedStates.add(locked)
                     keyToState[primaryKey] = locked
-                    quarantineStateLocked(locked)
                 } else {
                     overflowUnknownLocked = true
-                    quarantineKeyLocked(primaryKey)
                 }
                 val uniqueAlias = descriptor.uniqueAliasKey
                 if (uniqueAlias != null) {
                     keyToState[uniqueAlias]?.let {
                         it.unknownLocked = true
-                        quarantineStateLocked(it)
+                        it.quarantined = true
                     }
-                    quarantineKeyLocked(uniqueAlias)
                     if (uniqueAlias != primaryKey) {
                         recordUnknownAliasLocked(uniqueAlias)
                     }
