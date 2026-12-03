@@ -1132,7 +1132,8 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
             var deepest = 0
             val truncationReasons = linkedSetOf<String>()
             fun visit(node: AccessibilityNodeInfo, depth: Int, parent: Int, expose: Boolean, keyboard: Boolean = false,
-                webEditorContainer: Int = -1, chromeRegion: ChromeTreeRegions.Region = ChromeTreeRegions.Region.OTHER) {
+                webEditorContainer: Int = -1, chromeRegion: ChromeTreeRegions.Region = ChromeTreeRegions.Region.OTHER,
+                ancestorStructureHash: String = "") {
                 deepest = maxOf(deepest, depth)
                 if (depth > 64 || visited >= nodeBudget || SystemClock.elapsedRealtime() - scanStarted > 2500) {
                     truncated = true
@@ -1190,6 +1191,20 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                 val nativeEditorId = if (!keyboard && node.isEditable && node.isFocused && !node.isPassword &&
                     Build.VERSION.SDK_INT >= 33 && (Build.VERSION.SDK_INT < 34 || !node.isAccessibilityDataSensitive))
                     node.uniqueId?.takeIf { it.isNotBlank() } else null
+                val nextAncestorHash = if (!keyboard) {
+                    val ancestorParts = listOf(
+                        "ancestor",
+                        ancestorStructureHash,
+                        className,
+                        resource,
+                        rect.flattenToString(),
+                        node.windowId.toString(),
+                    )
+                    operationHash(ancestorParts.joinToString("|") { "${it.length}:$it" })
+                } else ancestorStructureHash
+                val editorAncestorHash = if (!keyboard && node.isEditable && node.isFocused && !node.isPassword) {
+                    ancestorStructureHash
+                } else ""
                 val webContainer = if (!keyboard && node.packageName?.toString() == pkg &&
                     node.windowId == selected.selection.target && className == "android.webkit.WebView") index else webEditorContainer
                 if (keyboard) keyboardScan.record(text, description, node.className?.toString().orEmpty(),
@@ -1238,7 +1253,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                             terminal = terminalBinding?.evidence(node),
                             visualKeyChildCount = if (visualKey != null || imageCandidate) node.childCount else -1,
                             keyboardImageCandidate = imageCandidate, webEditorContainer = webContainer,
-                            nativeEditorId = nativeEditorId))
+                            nativeEditorId = nativeEditorId, ancestorStructureHash = editorAncestorHash))
                         native.add(node)
                     }
                 }
@@ -1249,7 +1264,7 @@ internal class AndroidControlPort(context: Context, private val mutationBlock: (
                     }
                     val child = node.getChild(i)
                     if (child == null) { truncated = true; truncationReasons.add("child_unavailable"); continue }
-                    owned.add(child); visit(child, depth + 1, index, expose, keyboard, webContainer, region)
+                    owned.add(child); visit(child, depth + 1, index, expose, keyboard, webContainer, region, nextAncestorHash)
                 }
             }
             var traversalFailure: String? = null

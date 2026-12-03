@@ -67,7 +67,7 @@ internal data class ControlNode(val id: Int, val text: String = "", val descript
     val sourcePackage: String = "", val keyboardKey: String = "", val textEntryKey: Boolean = false, val visualKeyCandidate: Boolean = false, val terminal: TerminalEvidence? = null,
     val visualKeyChildCount: Int = -1, val keyboardCursorGeneration: Long? = null,
     val keyboardImageCandidate: Boolean = false, val webEditorContainer: Int = -1,
-    val nativeEditorId: String? = null) {
+    val nativeEditorId: String? = null, val ancestorStructureHash: String = "") {
     fun json() = buildJsonObject {
         put("terminal_input_supported", terminal != null)
         if (terminal != null) {
@@ -2343,19 +2343,18 @@ internal class GenericControl(
                 }
                 val confirmedFrame = verified
                     ?: return stop("keyboard_postcondition_unavailable", unknown = attempted == true)
-                if (!sessionCurrent()) return stop("control_session_changed_observe_again", unknown = true)
+                if (!sessionCurrent() || !sameImageConsent()) return stop(authorityRevokedReason(), unknown = true)
+                pendingStepState = PendingKeyStepState.CONFIRMED
                 if (parsedRequest.reuseMaps) {
                     val confirmedIdentity = InitialProofRenewalLedger.resolveEditorIdentity(confirmedFrame)
                     initialProofRenewalLedger.verifyAdmittedContinuation(admittedLedgerHandle, confirmedIdentity)?.let { denial ->
+                        val isUnknownDenial = denial == InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED
                         keyboardCheckpoint = null
                         initialProofRenewalBudgetReason = denial.code
                         admittedLedgerHandle = null
                         return stop(
-                            when (denial) {
-                                InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
-                                else -> "editor_identity_conflict"
-                            },
-                            unknown = false,
+                            if (isUnknownDenial) "keyboard_goal_unknown_locked" else "editor_identity_conflict",
+                            unknown = isUnknownDenial,
                         )
                     }
                     editorIdentity = confirmedIdentity
@@ -2365,7 +2364,6 @@ internal class GenericControl(
                 lastConfirmedDisplayGeneration = maxOf(lastConfirmedDisplayGeneration, proof.displayGeneration)
                 checkpoint(confirmedFrame)
                 confirmed++
-                pendingStepState = PendingKeyStepState.CONFIRMED
                 emitKeyCheckpoint(PendingKeyStepState.CONFIRMED, index + 1, "key_confirmed", outcomeUnknown = false, knownSubmitted = true)
                 if (autonomousProof != null) {
                     port.advanceAutonomousKeyboardStep(autonomousProof.nonce, index)
@@ -2394,18 +2392,20 @@ internal class GenericControl(
         pendingStepState = PendingKeyStepState.FINAL_READ
         pendingKeyIndex = null
         emitKeyCheckpoint(PendingKeyStepState.FINAL_READ, null, "final_read_start", outcomeUnknown = false)
+        if (!sessionCurrent() || !sameImageConsent()) return stop(authorityRevokedReason(), unknown = true)
         if (deadlineExpired()) return stop("six_key_sequence_deadline_exceeded", unknown = true)
         var finalFrame = port.capture()
         var postReadRetries = 0
         while (finalFrame.reason != null &&
             DisplayObservationRecoveryPolicy.isRecoverableRecaptureReason(finalFrame.reason) &&
-            postReadRetries < 2 && sessionCurrent() && !deadlineExpired()
+            postReadRetries < 2 && sessionCurrent() && sameImageConsent() && !deadlineExpired()
         ) {
             postReadRetries++
             finalFrame = port.capture()
         }
+        if (!sessionCurrent() || !sameImageConsent()) return stop(authorityRevokedReason(), unknown = true)
         val result = finalFrame.inputTarget
-        if (!sessionCurrent() || !KeyboardEditorContinuity.sameFocusedEditor(lastVerified, finalFrame,
+        if (!KeyboardEditorContinuity.sameFocusedEditor(lastVerified, finalFrame,
                 allowAnonymousResize = true) || !KeyboardEditorContinuity.sameValue(lastVerified, finalFrame) ||
             result == null || result.text != expectedFinalText ||
             result.selectionStart != expectedFinalText.length || result.selectionEnd != expectedFinalText.length)
@@ -2413,18 +2413,22 @@ internal class GenericControl(
         if (parsedRequest.reuseMaps) {
             val finalIdentity = InitialProofRenewalLedger.resolveEditorIdentity(finalFrame)
             initialProofRenewalLedger.verifyAdmittedContinuation(admittedLedgerHandle, finalIdentity)?.let { denial ->
+                val isUnknownDenial = denial == InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED
                 keyboardCheckpoint = null
                 initialProofRenewalBudgetReason = denial.code
                 admittedLedgerHandle = null
                 return stop(
-                    when (denial) {
-                        InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
-                        else -> "editor_identity_conflict"
-                    },
-                    unknown = false,
+                    if (isUnknownDenial) "keyboard_goal_unknown_locked" else "editor_identity_conflict",
+                    unknown = isUnknownDenial,
                 )
             }
             editorIdentity = finalIdentity
+        }
+        if (!sessionCurrent() || !sameImageConsent()) {
+            keyboardCheckpoint = null
+            current = null
+            admittedLedgerHandle = null
+            return stop(authorityRevokedReason(), unknown = true)
         }
         // The final read, not the earlier transient postcondition, owns the next observation.
         publish(finalFrame)
@@ -2434,6 +2438,11 @@ internal class GenericControl(
         }
         editorIdentity?.takeIf { it.primaryKey != null }?.let { identity ->
             initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(identity)
+        }
+        if (!sessionCurrent() || !sameImageConsent()) {
+            keyboardCheckpoint = null
+            current = null
+            return stop(authorityRevokedReason(), unknown = true)
         }
         return OperationResult(summary = "Exact bounded visual keyboard sequence confirmed.",
             data = buildJsonObject {

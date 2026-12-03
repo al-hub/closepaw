@@ -2439,6 +2439,154 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertEquals(1, sharedLedger.usedFor(InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!))
     }
 
+    // === R4 P1 #1 (Round 2): Omitted non-interactive parent in frame.nodes still distinguished via ancestorStructureHash ===
+    @Test fun p1a_37_omittedParentNodeStillDistinguishedByAncestorStructureHashWithZeroOrdinalPollution() = runBlocking {
+        val ledger = InitialProofRenewalLedger()
+        // Both frames omit parent node id=50 from frame.nodes (parentSignature == "none"), share identical
+        // windowId=10, bounds, parent=50, webEditorContainer=-1, and unique resourceId, differing ONLY
+        // in ancestorStructureHash captured from OS traversal!
+        val hA = Harness(ledger = ledger).apply {
+            windowId = 10
+            editor = editor.copy(
+                nativeEditorId = null,
+                resourceId = "com.android.chrome:id/omitted_parent_y",
+                bounds = "0 0 400 80",
+                parent = 50,
+                webEditorContainer = -1,
+                ancestorStructureHash = "ancestor-hash-container-A",
+            )
+            extraNodes = emptyList() // parent id=50 is omitted from frame.nodes!
+        }
+        val frameA = hA.capture()
+        val idA = InitialProofRenewalLedger.resolveEditorIdentity(frameA)!!
+        val claimA = ledger.claim(idA, checkNotNull(frameA.inputTarget))
+        assertTrue(claimA.allowed)
+        val handleA = checkNotNull(claimA.handle)
+
+        val hB = Harness(ledger = ledger).apply {
+            windowId = 10
+            editor = editor.copy(
+                nativeEditorId = null,
+                resourceId = "com.android.chrome:id/omitted_parent_y",
+                bounds = "0 0 400 80",
+                parent = 50,
+                webEditorContainer = -1,
+                ancestorStructureHash = "ancestor-hash-container-B",
+            )
+            extraNodes = emptyList() // parent id=50 is omitted from frame.nodes!
+        }
+        val frameB = hB.capture()
+        val idB = InitialProofRenewalLedger.resolveEditorIdentity(frameB)!!
+        assertTrue(
+            "different ancestorStructureHash must produce distinct continuityAnchor even when parent node is omitted",
+            idA.continuityAnchor != idB.continuityAnchor,
+        )
+
+        val claimB = ledger.claim(idB, checkNotNull(frameB.inputTarget))
+        assertFalse(claimB.allowed)
+        assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, claimB.denialReason)
+
+        val reserveB = ledger.reserveOrReject(idB)
+        assertFalse(reserveB.allowed)
+        assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, reserveB.denialReason)
+
+        // Editor A handle suffers ZERO ordinal pollution once continuity broke!
+        val ordinalBefore = handleA.state.confirmedKeyOrdinal
+        ledger.recordConfirmedProgress(handleA, 3)
+        assertEquals(ordinalBefore, handleA.state.confirmedKeyOrdinal)
+    }
+
+    // === R4 P1 #2 (Round 2): confirmedFrame unique->duplicate transition aligns outcome_unknown=false with non-UNKNOWN ledger ===
+    @Test fun p1a_38_confirmedFrameUniqueToDuplicateConflictDoesNotFalseLockUnknownAndKeepsZeroOrdinal() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val baseHarness = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "postkey-x", resourceId = "com.android.chrome:id/postkey_y")
+        }
+        var postKey1Injected = false
+        val postKeyPort = object : ControlPort by baseHarness {
+            override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame {
+                if (!postKey1Injected && baseHarness.touched.size == 1) {
+                    postKey1Injected = true
+                    baseHarness.extraNodes = listOf(
+                        ControlNode(
+                            id = 2, text = "", resourceId = "com.android.chrome:id/postkey_y",
+                            className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                            enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+                        ),
+                    )
+                }
+                return baseHarness.capture()
+            }
+        }
+        val ctrl = GenericControl(postKeyPort, { baseHarness.allowed }, now = { baseHarness.nowMs }, initialProofRenewalLedger = sharedLedger)
+        val (o1, v1, s1) = baseHarness.observeSequence("가 ", targetControl = ctrl)
+        baseHarness.nowMs += 12_000L
+        val res = baseHarness.runSequence("가 ", null, o1, v1, s1, targetControl = ctrl)
+        assertFalse("confirmedFrame duplicate transition must fail", res.success)
+        assertEquals("editor_identity_conflict", res.summary)
+        assertEquals("editor_identity_conflict", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals(1, baseHarness.touched.size) // stopped immediately after key 1, never dispatched key 2!
+
+        // Internal ledger MUST NOT be false-locked as UNKNOWN (continuityBroken isolates it instead) AND ordinal == 0!
+        baseHarness.extraNodes = emptyList()
+        val cleanId = InitialProofRenewalLedger.resolveEditorIdentity(baseHarness.capture())!!
+        assertFalse("EDITOR_IDENTITY_CONFLICT must NOT false-lock ledger as UNKNOWN", sharedLedger.isScopeUnknownLocked(cleanId))
+        assertEquals(0, sharedLedger.confirmedKeyOrdinalFor(cleanId.primaryKey!!))
+        val recheck = sharedLedger.reserveOrReject(cleanId)
+        assertFalse(recheck.allowed)
+        assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, recheck.denialReason)
+    }
+
+    // === R4 P1 #3 (Round 2): Image consent revocation during finalFrame capture (session still ACTIVE) fails closed ===
+    @Test fun p1a_39_finalFrameConsentRevocationWithActiveSessionFailsClosedWithoutCheckpointOrOrdinal() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val sharedLedger = InitialProofRenewalLedger()
+            val baseHarness = Harness(ledger = sharedLedger).apply {
+                editor = editor.copy(nativeEditorId = "consent-final-x", resourceId = "com.android.chrome:id/consent_final_y")
+            }
+            var postLastKeyCaptures = 0
+            val revokingPort = object : ControlPort by baseHarness {
+                override suspend fun capture(): ControlFrame {
+                    // 1st capture after 3rd key is captureAfter (confirmedFrame -> passes);
+                    // 2nd capture is finalFrame = port.capture() -> revoke image consent while session stays ACTIVE!
+                    if (baseHarness.touched.size == 3) {
+                        postLastKeyCaptures++
+                        if (postLastKeyCaptures == 2) {
+                            ImageRevocationAuthority.revokeConsent()
+                        }
+                    }
+                    return baseHarness.capture()
+                }
+
+                override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+            }
+            val ctrl = GenericControl(revokingPort, { baseHarness.allowed }, now = { baseHarness.nowMs }, initialProofRenewalLedger = sharedLedger)
+            val (o1, v1, s1) = baseHarness.observeSequence("가 ", targetControl = ctrl)
+            baseHarness.nowMs += 12_000L
+            val res = baseHarness.runSequence("가 ", null, o1, v1, s1, targetControl = ctrl)
+            assertFalse("finalFrame consent revocation must fail closed", res.success)
+            assertEquals("screen_share_revoked", res.summary)
+            assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            assertEquals(ControlSession.State.ACTIVE, baseHarness.active.state)
+
+            // Ordinal MUST NOT have incremented!
+            val goalKey = InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!
+            assertEquals(0, sharedLedger.confirmedKeyOrdinalFor(goalKey))
+
+            // Checkpoint MUST be cleared (continuation with expected_prefix="가 " fails closed even after re-granting consent)!
+            ImageRevocationAuthority.grantConsent()
+            val (oCont, vCont, sCont) = baseHarness.observeSequence("나 ", targetControl = ctrl)
+            val resCont = baseHarness.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl)
+            assertFalse(resCont.success)
+            assertEquals("keyboard_sequence_prefix_unverified", resCont.summary)
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
     // === P1-② (R4): In-flight perform() exception / CancellationException locks UNKNOWN across new observe & new session ===
     @Test fun p1a_10_inFlightPerformExceptionAndCancellationLockGoalAcrossNewObserveAndNewSession() = runBlocking {
         for (throwable in listOf(

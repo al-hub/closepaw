@@ -952,6 +952,7 @@ internal class InitialProofRenewalLedger(
             parentSignature: String = "none",
             webEditorContainerId: Int = -1,
             webContainerSignature: String = "none",
+            ancestorStructureHash: String = "",
         ): String {
             val parts = listOf(
                 "editor_continuity",
@@ -964,6 +965,7 @@ internal class InitialProofRenewalLedger(
                 parentSignature,
                 webEditorContainerId.toString(),
                 webContainerSignature,
+                ancestorStructureHash,
             )
             return operationHash(parts.joinToString("|") { "${it.length}:$it" })
         }
@@ -1000,6 +1002,7 @@ internal class InitialProofRenewalLedger(
                 parentSignature = parentSignature,
                 webEditorContainerId = editor.webEditorContainer,
                 webContainerSignature = webContainerSignature,
+                ancestorStructureHash = editor.ancestorStructureHash,
             )
         }
 
