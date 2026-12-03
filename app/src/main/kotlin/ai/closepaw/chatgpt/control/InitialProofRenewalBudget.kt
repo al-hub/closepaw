@@ -521,6 +521,18 @@ internal class InitialProofRenewalLedger(
         keyToState[goal]?.confirmedKeyOrdinal ?: 0
     }
 
+    internal fun <T> withLedgerLockForTesting(block: () -> T): T = synchronized(lock) {
+        block()
+    }
+
+    internal fun confirmedKeyOrdinalForTesting(handle: GoalLedgerHandle): Int = synchronized(lock) {
+        handle.state.confirmedKeyOrdinal
+    }
+
+    internal fun confirmedKeyOrdinalForTesting(goal: GoalEditorKey): Int = synchronized(lock) {
+        keyToState[goal]?.confirmedKeyOrdinal ?: 0
+    }
+
     fun isScopeUnknownLocked(descriptor: EditorIdentityDescriptor): Boolean = synchronized(lock) {
         isScopeUnknownLockedLocked(descriptor)
     }
@@ -816,30 +828,21 @@ internal class InitialProofRenewalLedger(
     }
 
     /**
-     * Advances checkpoint ordinal ONLY on the exact healthy, continuity-verified [GoalState]
-     * pinned by [handle] while [authorized] still holds under [lock]. If [authorized] fails,
-     * locks and quarantines the handle state with ZERO ordinal advancement and returns `false`.
-     * Key-only progress recording is intentionally unsupported.
+     * Short, pure in-memory ordinal increment on the exact admitted [handle].
+     * Returns `true` ONLY when `confirmedKeyOrdinal` actually advanced; returns `false` on ledger no-op.
+     * Key-only progress recording and reverse-lock authorization callbacks are intentionally unsupported.
      */
-    fun recordConfirmedProgress(
-        handle: GoalLedgerHandle?,
-        confirmedKeysDelta: Int,
-        authorized: () -> Boolean = { true },
-    ): Boolean = synchronized(lock) {
-        if (!authorized()) {
-            handle?.state?.let {
-                it.unknownLocked = true
-                quarantineStateLocked(it)
+    fun recordConfirmedProgress(handle: GoalLedgerHandle?, confirmedKeysDelta: Int): Boolean {
+        if (handle == null || confirmedKeysDelta <= 0) return false
+        return synchronized(lock) {
+            val state = handle.state
+            if (state.unknownLocked || state.quarantined || state.continuityBroken ||
+                handle.continuityAnchor != state.anchorContinuity) {
+                return@synchronized false
             }
-            return false
-        }
-        if (handle == null || confirmedKeysDelta <= 0) return true
-        val state = handle.state
-        if (!state.unknownLocked && !state.quarantined && !state.continuityBroken &&
-            handle.continuityAnchor == state.anchorContinuity) {
             state.confirmedKeyOrdinal += confirmedKeysDelta
+            true
         }
-        true
     }
 
     private fun recordUnknownAliasLocked(aliasKey: GoalEditorKey) {
@@ -853,8 +856,8 @@ internal class InitialProofRenewalLedger(
     }
 
     /**
-     * Unified UNKNOWN lock recorder enforcing strict `<= maxTrackedGoals` (64) caps with
-     * overflow fail-closed flags across handle, primary, unique alias, duplicate resource,
+     * Unified UNKNOWN lock & quarantine recorder enforcing strict `<= maxTrackedGoals` (64) caps
+     * with overflow fail-closed flags across handle, primary, unique alias, duplicate resource,
      * and anonymous scopes.
      */
     fun markUnknown(
@@ -862,7 +865,10 @@ internal class InitialProofRenewalLedger(
         admittedHandle: GoalLedgerHandle? = null,
     ) {
         synchronized(lock) {
-            admittedHandle?.state?.let { it.unknownLocked = true }
+            admittedHandle?.state?.let {
+                it.unknownLocked = true
+                quarantineStateLocked(it)
+            }
             if (descriptor == null) {
                 if (admittedHandle == null) anonymousOverflowUnknownLocked = true
                 return
@@ -870,7 +876,11 @@ internal class InitialProofRenewalLedger(
             val dupKey = descriptor.duplicateResourceKey
             if (dupKey != null) {
                 recordAmbiguousResourceLocked(dupKey)
-                keyToState[dupKey]?.unknownLocked = true
+                keyToState[dupKey]?.let {
+                    it.unknownLocked = true
+                    quarantineStateLocked(it)
+                }
+                quarantineKeyLocked(dupKey)
                 recordUnknownAliasLocked(dupKey)
             }
             val primaryKey = descriptor.primaryKey
@@ -878,8 +888,11 @@ internal class InitialProofRenewalLedger(
                 val existingPrimary = keyToState[primaryKey]
                 if (existingPrimary != null) {
                     existingPrimary.unknownLocked = true
+                    quarantineStateLocked(existingPrimary)
                 } else if (admittedHandle != null) {
                     admittedHandle.state.unknownLocked = true
+                    quarantineStateLocked(admittedHandle.state)
+                    quarantineKeyLocked(primaryKey)
                     recordUnknownAliasLocked(primaryKey)
                 } else if (trackedStates.size < maxTrackedGoals) {
                     val locked = GoalState(anchorContinuity = descriptor.continuityAnchor).apply {
@@ -888,12 +901,18 @@ internal class InitialProofRenewalLedger(
                     }
                     trackedStates.add(locked)
                     keyToState[primaryKey] = locked
+                    quarantineStateLocked(locked)
                 } else {
                     overflowUnknownLocked = true
+                    quarantineKeyLocked(primaryKey)
                 }
                 val uniqueAlias = descriptor.uniqueAliasKey
                 if (uniqueAlias != null) {
-                    keyToState[uniqueAlias]?.unknownLocked = true
+                    keyToState[uniqueAlias]?.let {
+                        it.unknownLocked = true
+                        quarantineStateLocked(it)
+                    }
+                    quarantineKeyLocked(uniqueAlias)
                     if (uniqueAlias != primaryKey) {
                         recordUnknownAliasLocked(uniqueAlias)
                     }

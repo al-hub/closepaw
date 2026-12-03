@@ -3,6 +3,11 @@ package ai.closepaw.chatgpt.control
 import ai.closepaw.model.ScreenImage
 import ai.closepaw.model.ScreenImageSource
 import ai.closepaw.security.ImageRevocationAuthority
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -2538,133 +2543,493 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, recheck.denialReason)
     }
 
-    // === R4 P1 #3 (Round 2): Image consent revocation during finalFrame capture (session still ACTIVE) fails closed ===
-    @Test fun p1a_39_finalFrameConsentRevocationWithActiveSessionFailsClosedWithoutCheckpointOrOrdinal() = runBlocking {
+    private fun awaitThreadBlocked(thread: Thread, timeoutMs: Long = 5_000L) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (thread.state == Thread.State.BLOCKED) return
+            assertTrue("thread ${thread.name} terminated before reaching BLOCKED", thread.isAlive)
+            Thread.sleep(1L)
+        }
+        assertEquals("thread ${thread.name} did not reach BLOCKED within ${timeoutMs}ms", Thread.State.BLOCKED, thread.state)
+    }
+
+    private fun buildPostPublishHookedControl(
+        h: Harness,
+        onPostPublishPreCommit: () -> Unit,
+    ): GenericControl {
+        val finalFrameCaptured = AtomicBoolean(false)
+        val finalPublished = AtomicBoolean(false)
+        val hookFired = AtomicBoolean(false)
+        var postLastKeyCaptures = 0
+        val hookedPort = object : ControlPort by h {
+            override suspend fun capture(): ControlFrame {
+                val frame = h.capture()
+                if (h.touched.size == 3) {
+                    postLastKeyCaptures++
+                    if (postLastKeyCaptures == 2) {
+                        finalFrameCaptured.set(true)
+                    }
+                }
+                return frame
+            }
+
+            override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+        }
+        return GenericControl(
+            port = hookedPort,
+            allowed = {
+                if (finalPublished.get() && hookFired.compareAndSet(false, true)) {
+                    onPostPublishPreCommit()
+                }
+                h.allowed
+            },
+            now = {
+                if (finalFrameCaptured.get()) finalPublished.set(true)
+                h.nowMs
+            },
+            initialProofRenewalLedger = h.ledger,
+        )
+    }
+
+    // === Linearized Commit Test 1: Success control + capture-time revoke + deterministic latch Revoke-first ===
+    @Test fun p1a_39_finalFrameConsentRevocationAndRevokeFirstLinearizationWithLatch() = runBlocking {
         ImageRevocationAuthority.grantConsent()
         try {
-            val sharedLedger = InitialProofRenewalLedger()
-            val baseHarness = Harness(ledger = sharedLedger).apply {
-                editor = editor.copy(nativeEditorId = "consent-final-x", resourceId = "com.android.chrome:id/consent_final_y")
-            }
-            var postLastKeyCaptures = 0
-            val revokingPort = object : ControlPort by baseHarness {
-                override suspend fun capture(): ControlFrame {
-                    // 1st capture after 3rd key is captureAfter (confirmedFrame -> passes);
-                    // 2nd capture is finalFrame = port.capture() -> revoke image consent while session stays ACTIVE!
-                    if (baseHarness.touched.size == 3) {
-                        postLastKeyCaptures++
-                        if (postLastKeyCaptures == 2) {
-                            ImageRevocationAuthority.revokeConsent()
-                        }
-                    }
-                    return baseHarness.capture()
+            // Control: normal reuse_key_map=true sequence advances real ledger confirmedKeyOrdinal == 3
+            run {
+                val ctrlLedger = InitialProofRenewalLedger()
+                val hCtrl = Harness(ledger = ctrlLedger).apply {
+                    editor = editor.copy(nativeEditorId = "ctrl-ok-x", resourceId = "com.android.chrome:id/ctrl_ok_y")
                 }
-
-                override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+                val (o, v, s) = hCtrl.observeSequence("가 ")
+                hCtrl.nowMs += 12_000L
+                val ok = hCtrl.runSequence("가 ", null, o, v, s)
+                assertTrue(ok.summary, ok.success)
+                assertEquals(false, ok.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                val goalKey = InitialProofRenewalLedger.resolveGoalEditorKey(hCtrl.capture())!!
+                assertEquals(3, ctrlLedger.confirmedKeyOrdinalForTesting(goalKey))
             }
-            val ctrl = GenericControl(revokingPort, { baseHarness.allowed }, now = { baseHarness.nowMs }, initialProofRenewalLedger = sharedLedger)
-            val (o1, v1, s1) = baseHarness.observeSequence("가 ", targetControl = ctrl)
-            baseHarness.nowMs += 12_000L
-            val res = baseHarness.runSequence("가 ", null, o1, v1, s1, targetControl = ctrl)
-            assertFalse("finalFrame consent revocation must fail closed", res.success)
-            assertEquals("screen_share_revoked", res.summary)
-            assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
-            assertEquals(ControlSession.State.ACTIVE, baseHarness.active.state)
 
-            // Ordinal MUST NOT have incremented!
-            val goalKey = InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!
-            assertEquals(0, sharedLedger.confirmedKeyOrdinalFor(goalKey))
-
-            // Checkpoint MUST be cleared (continuation with expected_prefix="가 " fails closed even after re-granting consent)!
-            ImageRevocationAuthority.grantConsent()
-            val (oCont, vCont, sCont) = baseHarness.observeSequence("나 ", targetControl = ctrl)
-            val resCont = baseHarness.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl)
-            assertFalse(resCont.success)
-            assertEquals("keyboard_sequence_prefix_unverified", resCont.summary)
-
-            // Case B: finalFrame capture AND publish(finalFrame)/checkpoint(finalFrame) succeed, then image
-            // consent is revoked right after publish (call #3 after finalFrame) OR inside recordConfirmedProgress's
-            // authorized lambda (call #4 after finalFrame) -> screen_share_revoked, outcome_unknown=true,
-            // current=null, keyboardCheckpoint=null, ordinal==0, and UNKNOWN-locked against reclaim!
-            for (revokeAtSessionCallAfterFinalFrame in listOf(3, 4)) {
-                ImageRevocationAuthority.grantConsent()
-                val ledgerB = InitialProofRenewalLedger()
-                val hB = Harness(ledger = ledgerB).apply {
-                    editor = editor.copy(
-                        nativeEditorId = "consent-postpub-$revokeAtSessionCallAfterFinalFrame",
-                        resourceId = "com.android.chrome:id/consent_postpub_$revokeAtSessionCallAfterFinalFrame",
-                    )
+            // Case A: Revocation during finalFrame capture (session still ACTIVE)
+            run {
+                val sharedLedger = InitialProofRenewalLedger()
+                val baseHarness = Harness(ledger = sharedLedger).apply {
+                    editor = editor.copy(nativeEditorId = "consent-final-x", resourceId = "com.android.chrome:id/consent_final_y")
                 }
-                var finalFrameDone = false
-                var postLastKeyCapturesB = 0
-                var sessionChecksAfterFinal = 0
-                val postPubPort = object : ControlPort by hB {
+                var postLastKeyCaptures = 0
+                val revokingPort = object : ControlPort by baseHarness {
                     override suspend fun capture(): ControlFrame {
-                        val frame = hB.capture()
-                        if (hB.touched.size == 3) {
-                            postLastKeyCapturesB++
-                            if (postLastKeyCapturesB == 2) {
-                                finalFrameDone = true
-                            }
-                        }
-                        return frame
-                    }
-
-                    override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
-
-                    override fun session(): ControlSession {
-                        if (finalFrameDone) {
-                            sessionChecksAfterFinal++
-                            if (sessionChecksAfterFinal == revokeAtSessionCallAfterFinalFrame) {
+                        if (baseHarness.touched.size == 3) {
+                            postLastKeyCaptures++
+                            if (postLastKeyCaptures == 2) {
                                 ImageRevocationAuthority.revokeConsent()
                             }
                         }
-                        return hB.active
+                        return baseHarness.capture()
                     }
-                }
-                val ctrlB = GenericControl(postPubPort, { hB.allowed }, now = { hB.nowMs }, initialProofRenewalLedger = ledgerB)
-                val (oB, vB, sB) = hB.observeSequence("가 ", targetControl = ctrlB)
-                hB.nowMs += 12_000L
-                val resB = hB.runSequence("가 ", null, oB, vB, sB, targetControl = ctrlB)
-                assertFalse("revoke@$revokeAtSessionCallAfterFinalFrame must fail closed", resB.success)
-                assertEquals("screen_share_revoked", resB.summary)
-                assertEquals(true, resB.data["outcome_unknown"]?.jsonPrimitive?.boolean)
-                assertEquals(ControlSession.State.ACTIVE, hB.active.state)
 
-                // current MUST have been cleared (observation_required on stale/published obs reuse)
-                val staleAction = ctrlB.action(buildJsonObject {
-                    put("action", "click")
-                    put("session_id", hB.active.id)
-                    put("observation_id", oB)
-                    put("node_id", 1)
+                    override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+                }
+                val ctrl = GenericControl(revokingPort, { baseHarness.allowed }, now = { baseHarness.nowMs }, initialProofRenewalLedger = sharedLedger)
+                val (o1, v1, s1) = baseHarness.observeSequence("가 ", targetControl = ctrl)
+                baseHarness.nowMs += 12_000L
+                val res = baseHarness.runSequence("가 ", null, o1, v1, s1, targetControl = ctrl)
+                assertFalse("finalFrame consent revocation must fail closed", res.success)
+                assertEquals("screen_share_revoked", res.summary)
+                assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                assertEquals(ControlSession.State.ACTIVE, baseHarness.active.state)
+                val goalKey = InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!
+                assertEquals(0, sharedLedger.confirmedKeyOrdinalForTesting(goalKey))
+                ImageRevocationAuthority.grantConsent()
+                val (oCont, vCont, sCont) = baseHarness.observeSequence("나 ", targetControl = ctrl)
+                val resCont = baseHarness.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl)
+                assertFalse(resCont.success)
+                assertEquals("keyboard_sequence_prefix_unverified", resCont.summary)
+            }
+
+            // Case B (Revoke-first via deterministic latches): pause commit thread after publish(finalFrame)
+            // outside all monitors -> complete revokeConsent() on separate thread -> resume commit!
+            run {
+                ImageRevocationAuthority.grantConsent()
+                val ledger = InitialProofRenewalLedger()
+                val h = Harness(ledger = ledger).apply {
+                    editor = editor.copy(nativeEditorId = "latch-rev-x", resourceId = "com.android.chrome:id/latch_rev_y")
+                }
+                val reachedPreCommit = CountDownLatch(1)
+                val proceedToCommit = CountDownLatch(1)
+                val ctrl = buildPostPublishHookedControl(h) {
+                    reachedPreCommit.countDown()
+                    assertTrue("proceedToCommit timed out", proceedToCommit.await(5, TimeUnit.SECONDS))
+                }
+                val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                h.nowMs += 12_000L
+                val resultRef = AtomicReference<ai.closepaw.chatgpt.operations.OperationResult>()
+                val errorRef = AtomicReference<Throwable>()
+                val commitThread = Thread({
+                    try {
+                        resultRef.set(runBlocking { h.runSequence("가 ", null, o, v, s, targetControl = ctrl) })
+                    } catch (t: Throwable) {
+                        errorRef.set(t)
+                    }
+                }, "commit-revoke-first")
+                commitThread.start()
+                assertTrue("commit thread did not reach pre-commit boundary", reachedPreCommit.await(5, TimeUnit.SECONDS))
+
+                val revokerThread = Thread({ ImageRevocationAuthority.revokeConsent() }, "revoker-first")
+                revokerThread.start()
+                revokerThread.join(5_000L)
+                assertFalse("revoker thread hung", revokerThread.isAlive)
+
+                proceedToCommit.countDown()
+                commitThread.join(5_000L)
+                assertFalse("commit thread hung", commitThread.isAlive)
+                assertNull("commit thread threw: ${errorRef.get()}", errorRef.get())
+
+                val res = checkNotNull(resultRef.get())
+                assertFalse(res.success)
+                assertEquals("screen_share_revoked", res.summary)
+                assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+
+                // current cleared -> stale action fails observation_required
+                val staleAction = ctrl.action(buildJsonObject {
+                    put("action", "click"); put("session_id", h.active.id); put("observation_id", o); put("node_id", 1)
                 })
                 assertFalse(staleAction.success)
                 assertEquals("observation_required", staleAction.data["reason_code"]?.jsonPrimitive?.content)
 
-                // Ordinal MUST be 0 AND ledger MUST be UNKNOWN-locked!
-                val idB = InitialProofRenewalLedger.resolveEditorIdentity(hB.capture())!!
-                assertEquals(0, ledgerB.confirmedKeyOrdinalFor(idB.primaryKey!!))
-                assertTrue(ledgerB.isScopeUnknownLocked(idB))
+                // Real ledger ordinal == 0, UNKNOWN-locked, AND both bound keys quarantined!
+                val id = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                val primaryKey = checkNotNull(id.primaryKey)
+                val aliasKey = checkNotNull(id.uniqueAliasKey)
+                assertEquals(0, ledger.confirmedKeyOrdinalForTesting(primaryKey))
+                assertTrue(ledger.isScopeUnknownLocked(id))
+                assertTrue(ledger.isKeyQuarantined(primaryKey))
+                assertTrue(ledger.isKeyQuarantined(aliasKey))
 
-                // Checkpoint cleared AND subsequent expired-proof reclaim blocked with UNKNOWN_OUTCOME_LOCKED!
+                // Follow-up continuation, expired re-claim, and fresh reuse ALL rejected!
                 ImageRevocationAuthority.grantConsent()
-                finalFrameDone = false
-                val (oContB, vContB, sContB) = hB.observeSequence("나 ", targetControl = ctrlB)
-                val resContB = hB.runSequence("나 ", "가 ", oContB, vContB, sContB, targetControl = ctrlB)
-                assertFalse(resContB.success)
-                assertEquals("keyboard_sequence_prefix_unverified", resContB.summary)
+                val ctrlFollow = GenericControl(h, { h.allowed }, now = { h.nowMs }, initialProofRenewalLedger = ledger)
+                val (oCont, vCont, sCont) = h.observeSequence("나 ", targetControl = ctrl)
+                assertEquals("keyboard_sequence_prefix_unverified", h.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl).summary)
 
-                hB.editor = hB.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
-                val (oRecB, vRecB, sRecB) = hB.observeSequence("가 ", targetControl = ctrlB)
-                val capBeforeRecB = hB.visualCaptures
-                val touchedBeforeRecB = hB.touched.size
-                hB.nowMs += 12_000L
-                val resRecB = hB.runSequence("가 ", null, oRecB, vRecB, sRecB, targetControl = ctrlB)
-                assertFalse(resRecB.success)
-                assertEquals("keyboard_goal_unknown_locked", resRecB.summary)
-                assertEquals("unknown_outcome_locked", resRecB.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
-                assertEquals(capBeforeRecB, hB.visualCaptures)
-                assertEquals(touchedBeforeRecB, hB.touched.size)
+                h.editor = h.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
+                val (oRec, vRec, sRec) = h.observeSequence("가 ", targetControl = ctrlFollow)
+                val capBefore = h.visualCaptures
+                val touchBefore = h.touched.size
+                h.nowMs += 12_000L
+                val recRes = h.runSequence("가 ", null, oRec, vRec, sRec, targetControl = ctrlFollow)
+                assertFalse(recRes.success)
+                assertEquals("keyboard_goal_unknown_locked", recRes.summary)
+                assertEquals(capBefore, h.visualCaptures)
+                assertEquals(touchBefore, h.touched.size)
+
+                val (oFresh, vFresh, sFresh) = h.observeSequence("가 ", targetControl = ctrlFollow)
+                val freshRes = h.runSequence("가 ", null, oFresh, vFresh, sFresh, targetControl = ctrlFollow)
+                assertFalse(freshRes.success)
+                assertEquals("keyboard_goal_unknown_locked", freshRes.summary)
+                assertEquals(touchBefore, h.touched.size)
+            }
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
+    // === Linearized Commit Test 2: Commit-first proving real monitor contention (Ledger & ImageRevocationAuthority) with 0 deadlock ===
+    @Test fun p1a_40_commitFirstProvesRealLedgerAndConsentMonitorContentionWithZeroDeadlock() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val ledger = InitialProofRenewalLedger()
+            val h = Harness(ledger = ledger).apply {
+                editor = editor.copy(nativeEditorId = "commit-first-x", resourceId = "com.android.chrome:id/commit_first_y")
+            }
+            val reachedPreCommit = CountDownLatch(1)
+            val ledgerLocked = CountDownLatch(1)
+            val releaseLedgerLock = CountDownLatch(1)
+            val ctrl = buildPostPublishHookedControl(h) {
+                reachedPreCommit.countDown()
+                // Wait outside all monitors until test thread holds the real ledger lock,
+                // then proceed straight into ControlSession -> ImageRevocationAuthority -> Ledger.
+                assertTrue("ledgerLocked timed out", ledgerLocked.await(5, TimeUnit.SECONDS))
+            }
+            val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+            h.nowMs += 12_000L
+
+            val commitResult = AtomicReference<ai.closepaw.chatgpt.operations.OperationResult>()
+            val commitError = AtomicReference<Throwable>()
+            val commitThread = Thread({
+                try {
+                    commitResult.set(runBlocking { h.runSequence("가 ", null, o, v, s, targetControl = ctrl) })
+                } catch (t: Throwable) {
+                    commitError.set(t)
+                }
+            }, "commit-first-thread")
+            commitThread.start()
+            assertTrue("commit thread did not reach pre-commit", reachedPreCommit.await(5, TimeUnit.SECONDS))
+
+            // Hold real ledger lock from a separate thread so commitThread blocks inside recordConfirmedProgress
+            // while holding BOTH ControlSession and ImageRevocationAuthority monitors!
+            val lockError = AtomicReference<Throwable>()
+            val ledgerHolder = Thread({
+                try {
+                    ledger.withLedgerLockForTesting {
+                        ledgerLocked.countDown()
+                        assertTrue("releaseLedgerLock timed out", releaseLedgerLock.await(5, TimeUnit.SECONDS))
+                    }
+                } catch (t: Throwable) {
+                    lockError.set(t)
+                }
+            }, "ledger-lock-holder")
+            ledgerHolder.start()
+            assertTrue("ledger lock was not acquired", ledgerLocked.await(5, TimeUnit.SECONDS))
+            awaitThreadBlocked(commitThread, 5_000L)
+
+            // Start concurrent revokeConsent() -> MUST block on ImageRevocationAuthority monitor held by commitThread!
+            val revokerStarted = CountDownLatch(1)
+            val revokerThread = Thread({
+                revokerStarted.countDown()
+                ImageRevocationAuthority.revokeConsent()
+            }, "consent-revoker-contender")
+            revokerThread.start()
+            assertTrue(revokerStarted.await(5, TimeUnit.SECONDS))
+            awaitThreadBlocked(revokerThread, 5_000L)
+
+            // Release ledger lock -> BOTH threads complete within timeout (0 deadlock)!
+            releaseLedgerLock.countDown()
+            ledgerHolder.join(5_000L)
+            commitThread.join(5_000L)
+            revokerThread.join(5_000L)
+            assertFalse("ledgerHolder hung", ledgerHolder.isAlive)
+            assertFalse("commitThread hung (deadlock!)", commitThread.isAlive)
+            assertFalse("revokerThread hung (deadlock!)", revokerThread.isAlive)
+            assertNull("ledgerHolder threw: ${lockError.get()}", lockError.get())
+            assertNull("commitThread threw: ${commitError.get()}", commitError.get())
+
+            val res = checkNotNull(commitResult.get())
+            assertTrue("commit-first must succeed: ${res.summary}", res.success)
+            assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+            val id = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+            assertEquals(3, ledger.confirmedKeyOrdinalForTesting(id.primaryKey!!))
+            assertFalse("commit-first must not UNKNOWN-lock ledger", ledger.isScopeUnknownLocked(id))
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
+    // === Linearized Commit Test 3: Session pause() & end() both Pause/End-first and Commit-first with real monitor contention ===
+    @Test fun p1a_41_sessionPauseAndEndBothLinearizationOrdersWithRealMonitorContention() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val transitions: List<Pair<String, (ControlSession) -> Unit>> = listOf(
+                "pause" to { s -> s.pause() },
+                "end" to { s -> s.end() },
+            )
+            for ((name, transition) in transitions) {
+                // Sub-case 1: Pause/End-first via latch
+                run {
+                    ImageRevocationAuthority.grantConsent()
+                    val ledger = InitialProofRenewalLedger()
+                    val h = Harness(ledger = ledger).apply {
+                        editor = editor.copy(nativeEditorId = "sess-$name-first-x", resourceId = "com.android.chrome:id/sess_${name}_first_y")
+                    }
+                    val reachedPreCommit = CountDownLatch(1)
+                    val proceedToCommit = CountDownLatch(1)
+                    val ctrl = buildPostPublishHookedControl(h) {
+                        reachedPreCommit.countDown()
+                        assertTrue(proceedToCommit.await(5, TimeUnit.SECONDS))
+                    }
+                    val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                    h.nowMs += 12_000L
+                    val resultRef = AtomicReference<ai.closepaw.chatgpt.operations.OperationResult>()
+                    val errRef = AtomicReference<Throwable>()
+                    val commitThread = Thread({
+                        try {
+                            resultRef.set(runBlocking { h.runSequence("가 ", null, o, v, s, targetControl = ctrl) })
+                        } catch (t: Throwable) {
+                            errRef.set(t)
+                        }
+                    }, "commit-$name-first")
+                    commitThread.start()
+                    assertTrue(reachedPreCommit.await(5, TimeUnit.SECONDS))
+
+                    val transitionThread = Thread({ transition(h.active) }, "session-$name-first")
+                    transitionThread.start()
+                    transitionThread.join(5_000L)
+                    assertFalse(transitionThread.isAlive)
+
+                    proceedToCommit.countDown()
+                    commitThread.join(5_000L)
+                    assertFalse(commitThread.isAlive)
+                    assertNull(errRef.get())
+
+                    val res = checkNotNull(resultRef.get())
+                    assertFalse("$name-first must fail", res.success)
+                    assertEquals("control_session_changed_observe_again", res.summary)
+                    assertEquals(true, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                    val id = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                    val primaryKey = checkNotNull(id.primaryKey)
+                    val aliasKey = checkNotNull(id.uniqueAliasKey)
+                    assertEquals(0, ledger.confirmedKeyOrdinalForTesting(primaryKey))
+                    assertTrue(ledger.isScopeUnknownLocked(id))
+                    assertTrue(ledger.isKeyQuarantined(primaryKey))
+                    assertTrue(ledger.isKeyQuarantined(aliasKey))
+                }
+
+                // Sub-case 2: Commit-first while session.pause()/end() blocks on real ControlSession monitor!
+                run {
+                    ImageRevocationAuthority.grantConsent()
+                    val ledger = InitialProofRenewalLedger()
+                    val h = Harness(ledger = ledger).apply {
+                        editor = editor.copy(nativeEditorId = "sess-$name-after-x", resourceId = "com.android.chrome:id/sess_${name}_after_y")
+                    }
+                    val reachedPreCommit = CountDownLatch(1)
+                    val ledgerLocked = CountDownLatch(1)
+                    val releaseLedgerLock = CountDownLatch(1)
+                    val ctrl = buildPostPublishHookedControl(h) {
+                        reachedPreCommit.countDown()
+                        assertTrue("ledgerLocked timed out ($name)", ledgerLocked.await(5, TimeUnit.SECONDS))
+                    }
+                    val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                    h.nowMs += 12_000L
+
+                    val resultRef = AtomicReference<ai.closepaw.chatgpt.operations.OperationResult>()
+                    val errRef = AtomicReference<Throwable>()
+                    val commitThread = Thread({
+                        try {
+                            resultRef.set(runBlocking { h.runSequence("가 ", null, o, v, s, targetControl = ctrl) })
+                        } catch (t: Throwable) {
+                            errRef.set(t)
+                        }
+                    }, "commit-$name-after")
+                    commitThread.start()
+                    assertTrue(reachedPreCommit.await(5, TimeUnit.SECONDS))
+
+                    val lockErr = AtomicReference<Throwable>()
+                    val ledgerHolder = Thread({
+                        try {
+                            ledger.withLedgerLockForTesting {
+                                ledgerLocked.countDown()
+                                assertTrue(releaseLedgerLock.await(5, TimeUnit.SECONDS))
+                            }
+                        } catch (t: Throwable) {
+                            lockErr.set(t)
+                        }
+                    }, "ledger-holder-$name")
+                    ledgerHolder.start()
+                    assertTrue(ledgerLocked.await(5, TimeUnit.SECONDS))
+                    awaitThreadBlocked(commitThread, 5_000L)
+
+                    val transitionStarted = CountDownLatch(1)
+                    val transitionThread = Thread({
+                        transitionStarted.countDown()
+                        transition(h.active)
+                    }, "session-$name-contender")
+                    transitionThread.start()
+                    assertTrue(transitionStarted.await(5, TimeUnit.SECONDS))
+                    awaitThreadBlocked(transitionThread, 5_000L)
+
+                    releaseLedgerLock.countDown()
+                    ledgerHolder.join(5_000L)
+                    commitThread.join(5_000L)
+                    transitionThread.join(5_000L)
+                    assertFalse(ledgerHolder.isAlive)
+                    assertFalse(commitThread.isAlive)
+                    assertFalse(transitionThread.isAlive)
+                    assertNull(lockErr.get())
+                    assertNull(errRef.get())
+
+                    val res = checkNotNull(resultRef.get())
+                    assertTrue("commit before $name must succeed: ${res.summary}", res.success)
+                    assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                    val id = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                    assertEquals(3, ledger.confirmedKeyOrdinalForTesting(id.primaryKey!!))
+                    assertFalse(ledger.isScopeUnknownLocked(id))
+                }
+            }
+        } finally {
+            ImageRevocationAuthority.grantConsent()
+        }
+        Unit
+    }
+
+    // === Linearized Commit Test 4: Simultaneous CyclicBarrier(2) race across revokeConsent / pause / end ===
+    @Test fun p1a_42_cyclicBarrierSimultaneousRacesOnlyAllowLegalLinearizationsWithZeroDeadlock() = runBlocking {
+        ImageRevocationAuthority.grantConsent()
+        try {
+            val racers: List<Pair<String, (ControlSession) -> Unit>> = listOf(
+                "revokeConsent" to { _ -> ImageRevocationAuthority.revokeConsent() },
+                "sessionPause" to { s -> s.pause() },
+                "sessionEnd" to { s -> s.end() },
+            )
+            for ((racerName, raceAction) in racers) {
+                repeat(6) { round ->
+                    ImageRevocationAuthority.grantConsent()
+                    val ledger = InitialProofRenewalLedger()
+                    val h = Harness(ledger = ledger).apply {
+                        editor = editor.copy(
+                            nativeEditorId = "barrier-$racerName-$round-x",
+                            resourceId = "com.android.chrome:id/barrier_${racerName}_${round}_y",
+                        )
+                    }
+                    val barrier = CyclicBarrier(2)
+                    val ctrl = buildPostPublishHookedControl(h) {
+                        barrier.await(5, TimeUnit.SECONDS)
+                    }
+                    val (o, v, s) = h.observeSequence("가 ", targetControl = ctrl)
+                    h.nowMs += 12_000L
+
+                    val resultRef = AtomicReference<ai.closepaw.chatgpt.operations.OperationResult>()
+                    val commitErr = AtomicReference<Throwable>()
+                    val racerErr = AtomicReference<Throwable>()
+
+                    val commitThread = Thread({
+                        try {
+                            resultRef.set(runBlocking { h.runSequence("가 ", null, o, v, s, targetControl = ctrl) })
+                        } catch (t: Throwable) {
+                            commitErr.set(t)
+                        }
+                    }, "barrier-commit-$racerName-$round")
+                    val racerThread = Thread({
+                        try {
+                            barrier.await(5, TimeUnit.SECONDS)
+                            raceAction(h.active)
+                        } catch (t: Throwable) {
+                            racerErr.set(t)
+                        }
+                    }, "barrier-racer-$racerName-$round")
+
+                    commitThread.start()
+                    racerThread.start()
+                    commitThread.join(5_000L)
+                    racerThread.join(5_000L)
+                    assertFalse("commitThread hung ($racerName#$round)", commitThread.isAlive)
+                    assertFalse("racerThread hung ($racerName#$round)", racerThread.isAlive)
+                    assertNull("commitErr ($racerName#$round): ${commitErr.get()}", commitErr.get())
+                    assertNull("racerErr ($racerName#$round): ${racerErr.get()}", racerErr.get())
+
+                    val res = checkNotNull(resultRef.get())
+                    val id = InitialProofRenewalLedger.resolveEditorIdentity(h.capture())!!
+                    val primaryKey = checkNotNull(id.primaryKey)
+                    val aliasKey = checkNotNull(id.uniqueAliasKey)
+                    val ordinal = ledger.confirmedKeyOrdinalForTesting(primaryKey)
+                    val unknownLocked = ledger.isScopeUnknownLocked(id)
+                    val outcomeUnknown = res.data["outcome_unknown"]?.jsonPrimitive?.boolean
+
+                    if (res.success) {
+                        // Legal linearization (A): Commit-first
+                        assertEquals("commit-first outcome_unknown ($racerName#$round)", false, outcomeUnknown)
+                        assertEquals("commit-first ordinal ($racerName#$round)", 3, ordinal)
+                        assertFalse("commit-first must not be UNKNOWN-locked ($racerName#$round)", unknownLocked)
+                    } else {
+                        // Legal linearization (B): Revoke/Pause/End-first
+                        assertEquals("racer-first outcome_unknown ($racerName#$round)", true, outcomeUnknown)
+                        assertEquals("racer-first ordinal ($racerName#$round)", 0, ordinal)
+                        assertTrue("racer-first must be UNKNOWN-locked ($racerName#$round)", unknownLocked)
+                        assertTrue("racer-first primary quarantined ($racerName#$round)", ledger.isKeyQuarantined(primaryKey))
+                        assertTrue("racer-first alias quarantined ($racerName#$round)", ledger.isKeyQuarantined(aliasKey))
+                    }
+                }
             }
         } finally {
             ImageRevocationAuthority.grantConsent()

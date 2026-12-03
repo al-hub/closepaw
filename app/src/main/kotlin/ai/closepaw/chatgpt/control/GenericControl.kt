@@ -2424,7 +2424,8 @@ internal class GenericControl(
             }
             editorIdentity = finalIdentity
         }
-        if (!sessionCurrent() || !sameImageConsent()) {
+        val activeToken = ControlSession.ActiveToken(parsedRequest.sessionId, anchorEpoch)
+        if (!allowed() || port.session() !== session || !sessionCurrent() || !sameImageConsent()) {
             keyboardCheckpoint = null
             current = null
             return stop(authorityRevokedReason(), unknown = true)
@@ -2434,20 +2435,27 @@ internal class GenericControl(
         }
         // The final read, not the earlier transient postcondition, owns the next observation.
         publish(finalFrame)
+        val finalObservationId = current?.id
         checkpoint(finalFrame)
-        if (!sessionCurrent() || !sameImageConsent()) {
+        // Outer pre-lock check for external control/port switch; never called inside monitors.
+        if (!allowed() || port.session() !== session) {
             keyboardCheckpoint = null
             current = null
             return stop(authorityRevokedReason(), unknown = true)
         }
-        val progressRecorded = if (parsedRequest.reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
-            initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed) {
-                sessionCurrent() && sameImageConsent()
+        // Single strict lock order: ControlSession -> ImageRevocationAuthority -> InitialProofRenewalLedger.
+        // Critical section performs ONLY pure, short in-memory ordinal advancement (no I/O, OS calls,
+        // session transitions, allowed()/port.session() lookups, or external callbacks).
+        val committedProgress: Boolean? = session.commitIfCurrentActive(activeToken) {
+            ai.closepaw.security.ImageRevocationAuthority.commitIfEpochCurrent(consent) {
+                if (parsedRequest.reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
+                    initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed)
+                } else {
+                    false
+                }
             }
-        } else {
-            sessionCurrent() && sameImageConsent()
         }
-        if (!progressRecorded) {
+        if (committedProgress == null) {
             keyboardCheckpoint = null
             current = null
             return stop(authorityRevokedReason(), unknown = true)
@@ -2467,7 +2475,7 @@ internal class GenericControl(
                 put("app_result_verified", true); put("completed_keys", confirmed)
                 observationRetryReason?.let { put("observation_retry_reason_code", it) }
                 put("confirmed_image_fallback_spaces", imageFallbackSpaces)
-                current?.let { put("observation_id", it.id) }
+                finalObservationId?.let { put("observation_id", it) }
             })
     }
 
