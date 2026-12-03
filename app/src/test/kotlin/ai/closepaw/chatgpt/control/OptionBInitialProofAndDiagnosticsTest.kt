@@ -3,7 +3,6 @@ package ai.closepaw.chatgpt.control
 import ai.closepaw.model.ScreenImage
 import ai.closepaw.model.ScreenImageSource
 import ai.closepaw.security.ImageRevocationAuthority
-import java.lang.management.ManagementFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -2551,27 +2550,43 @@ class OptionBInitialProofAndDiagnosticsTest {
         expectedOwnerId: Long,
         timeoutMs: Long = 5_000L,
     ) {
-        val mxBean = ManagementFactory.getThreadMXBean()
+        val factoryClass = Class.forName("java.lang.management.ManagementFactory")
+        val mxBean = checkNotNull(factoryClass.getMethod("getThreadMXBean").invoke(null))
+        val mxBeanClass = Class.forName("java.lang.management.ThreadMXBean")
+        val getThreadInfoMethod = mxBeanClass.getMethod("getThreadInfo", Long::class.javaPrimitiveType)
+        val threadInfoClass = Class.forName("java.lang.management.ThreadInfo")
+        val getThreadStateMethod = threadInfoClass.getMethod("getThreadState")
+        val getLockInfoMethod = threadInfoClass.getMethod("getLockInfo")
+        val getLockOwnerIdMethod = threadInfoClass.getMethod("getLockOwnerId")
+        val lockInfoClass = Class.forName("java.lang.management.LockInfo")
+        val getIdentityHashCodeMethod = lockInfoClass.getMethod("getIdentityHashCode")
+
         val expectedHash = System.identityHashCode(expectedMonitor)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var lastState: Any? = null
+        var lastLockHash: Any? = null
+        var lastOwnerId: Any? = null
         while (System.nanoTime() < deadline) {
             @Suppress("DEPRECATION")
-            val info = mxBean.getThreadInfo(thread.id)
-            if (info != null &&
-                info.threadState == Thread.State.BLOCKED &&
-                info.lockInfo?.identityHashCode == expectedHash &&
-                info.lockOwnerId == expectedOwnerId) {
-                return
+            val info = getThreadInfoMethod.invoke(mxBean, thread.id)
+            if (info != null) {
+                lastState = getThreadStateMethod.invoke(info)
+                val lockInfo = getLockInfoMethod.invoke(info)
+                lastLockHash = lockInfo?.let { getIdentityHashCodeMethod.invoke(it) }
+                lastOwnerId = getLockOwnerIdMethod.invoke(info)
+                if (lastState == Thread.State.BLOCKED &&
+                    lastLockHash == expectedHash &&
+                    lastOwnerId == expectedOwnerId) {
+                    return
+                }
             }
             assertTrue("thread ${thread.name} terminated before blocking on expected monitor", thread.isAlive)
             Thread.sleep(1L)
         }
-        @Suppress("DEPRECATION")
-        val info = mxBean.getThreadInfo(thread.id)
         fail(
             "thread ${thread.name} did not block on expected monitor within ${timeoutMs}ms " +
-                "(state=${info?.threadState}, lockHash=${info?.lockInfo?.identityHashCode}, expectedHash=$expectedHash, " +
-                "lockOwnerId=${info?.lockOwnerId}, expectedOwnerId=$expectedOwnerId)",
+                "(state=$lastState, lockHash=$lastLockHash, expectedHash=$expectedHash, " +
+                "lockOwnerId=$lastOwnerId, expectedOwnerId=$expectedOwnerId)",
         )
     }
 
