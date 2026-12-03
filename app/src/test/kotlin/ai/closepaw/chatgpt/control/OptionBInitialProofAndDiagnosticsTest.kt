@@ -2161,6 +2161,284 @@ class OptionBInitialProofAndDiagnosticsTest {
         assertTrue(h.touched.isEmpty())
     }
 
+    // === P1 Fix 1 (Copilot P1): Y healthy -> X separate UNKNOWN -> same-continuity X+Y locks & quarantines Y -> Y alone blocked with UNKNOWN_OUTCOME_LOCKED ===
+    @Test fun p1a_33_unknownPairRequestQuarantinesAndLocksAlreadyBoundPartnerState() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+
+        // 1) Y alone creates a healthy bound state
+        val hY = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/cop_partner_y")
+        }
+        val (o1, v1, s1) = hY.observeSequence("가 ")
+        assertTrue(hY.runSequence("가 ", null, o1, v1, s1).success)
+        assertEquals(1, sharedLedger.trackedGoalCount())
+
+        // 2) X alone creates a separate state and enters UNKNOWN
+        val hX = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "cop-unk-x", resourceId = "")
+            forceUnknownOnPerform = true
+        }
+        val (o2, v2, s2) = hX.observeSequence("가 ")
+        val unkX = hX.runSequence("가 ", null, o2, v2, s2)
+        assertFalse(unkX.success)
+        assertEquals(true, unkX.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals(2, sharedLedger.trackedGoalCount())
+
+        // 3) Same-continuity X+Y arrives -> UNKNOWN_OUTCOME_LOCKED AND locks + quarantines Y's existing state!
+        val hXY = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "cop-unk-x", resourceId = "com.android.chrome:id/cop_partner_y")
+        }
+        val (o3, v3, s3) = hXY.observeSequence("가 ")
+        val capBefore3 = hXY.visualCaptures
+        hXY.nowMs += 12_000L
+        val blockedXY = hXY.runSequence("가 ", null, o3, v3, s3)
+        assertFalse(blockedXY.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedXY.summary)
+        assertEquals("unknown_outcome_locked", blockedXY.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capBefore3, hXY.visualCaptures)
+        assertTrue(hXY.touched.isEmpty())
+
+        // 4) Subsequent Y ALONE (both fresh AND expired) MUST be blocked with UNKNOWN_OUTCOME_LOCKED!
+        val hYAfter = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/cop_partner_y")
+        }
+        val (o4, v4, s4) = hYAfter.observeSequence("가 ")
+        val blockedYFresh = hYAfter.runSequence("가 ", null, o4, v4, s4)
+        assertFalse(blockedYFresh.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedYFresh.summary)
+        assertEquals("unknown_outcome_locked", blockedYFresh.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertTrue(hYAfter.touched.isEmpty())
+
+        val (o5, v5, s5) = hYAfter.observeSequence("가 ")
+        val capBefore5 = hYAfter.visualCaptures
+        hYAfter.nowMs += 12_000L
+        val blockedYExpired = hYAfter.runSequence("가 ", null, o5, v5, s5)
+        assertFalse(blockedYExpired.success)
+        assertEquals("keyboard_goal_unknown_locked", blockedYExpired.summary)
+        assertEquals("unknown_outcome_locked", blockedYExpired.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(capBefore5, hYAfter.visualCaptures)
+        assertTrue(hYAfter.touched.isEmpty())
+    }
+
+    // === P1 Fix 2 (R4 P1 #1): Same windowId/bounds/unique resource:Y with different parent or webEditorContainer fails closed with 0 ordinal pollution ===
+    @Test fun p1a_34_sameWindowAndBoundsDifferentParentOrWebContainerBlockedWithoutOrdinalPollution() = runBlocking {
+        // Part A: Different parent ID & parent structure -> EDITOR_IDENTITY_CONFLICT + 0 ordinal pollution on A's handle
+        run {
+            val ledger = InitialProofRenewalLedger()
+            val parentA = ControlNode(
+                id = 50, className = "android.widget.LinearLayout", resourceId = "com.android.chrome:id/parent_a",
+                bounds = "0 0 1080 200", parent = 5, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val parentB = ControlNode(
+                id = 60, className = "android.widget.FrameLayout", resourceId = "com.android.chrome:id/parent_b",
+                bounds = "0 0 1080 200", parent = 6, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val hA = Harness(ledger = ledger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = null,
+                    resourceId = "com.android.chrome:id/struct_y",
+                    bounds = "0 0 400 80",
+                    parent = 50,
+                    webEditorContainer = -1,
+                )
+                extraNodes = listOf(parentA)
+            }
+            val frameA = hA.capture()
+            val idA = InitialProofRenewalLedger.resolveEditorIdentity(frameA)!!
+            val claimA = ledger.claim(idA, checkNotNull(frameA.inputTarget))
+            assertTrue(claimA.allowed)
+            val handleA = checkNotNull(claimA.handle)
+
+            val hB = Harness(ledger = ledger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = null,
+                    resourceId = "com.android.chrome:id/struct_y",
+                    bounds = "0 0 400 80",
+                    parent = 60,
+                    webEditorContainer = -1,
+                )
+                extraNodes = listOf(parentB)
+            }
+            val frameB = hB.capture()
+            val idB = InitialProofRenewalLedger.resolveEditorIdentity(frameB)!!
+            assertTrue("different parent must yield distinct continuityAnchor", idA.continuityAnchor != idB.continuityAnchor)
+
+            val claimB = ledger.claim(idB, checkNotNull(frameB.inputTarget))
+            assertFalse(claimB.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, claimB.denialReason)
+
+            val reserveB = ledger.reserveOrReject(idB)
+            assertFalse(reserveB.allowed)
+            assertEquals(InitialProofRenewalDenialReason.EDITOR_IDENTITY_CONFLICT, reserveB.denialReason)
+
+            // Handle A must suffer 0 ordinal pollution once continuity broke!
+            val ordinalBefore = handleA.state.confirmedKeyOrdinal
+            ledger.recordConfirmedProgress(handleA, 4)
+            assertEquals(ordinalBefore, handleA.state.confirmedKeyOrdinal)
+        }
+
+        // Part B: Different webEditorContainer (same windowId, bounds, parent, unique resource:Y) -> EDITOR_IDENTITY_CONFLICT
+        run {
+            val ledger = InitialProofRenewalLedger()
+            val webA = ControlNode(
+                id = 70, className = "android.webkit.WebView", resourceId = "com.android.chrome:id/web_a",
+                bounds = "0 100 1080 1800", parent = 5, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val webB = ControlNode(
+                id = 80, className = "android.webkit.WebView", resourceId = "com.android.chrome:id/web_b",
+                bounds = "0 100 1080 1800", parent = 5, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+            )
+            val hWebA = Harness(ledger = ledger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = null,
+                    resourceId = "com.android.chrome:id/web_struct_y",
+                    bounds = "0 0 400 80",
+                    parent = 50,
+                    webEditorContainer = 70,
+                )
+                extraNodes = listOf(webA)
+            }
+            val (o1, v1, s1) = hWebA.observeSequence("가 ")
+            hWebA.nowMs += 12_000L
+            assertTrue(hWebA.runSequence("가 ", null, o1, v1, s1).success)
+
+            val hWebB = Harness(ledger = ledger).apply {
+                windowId = 10
+                editor = editor.copy(
+                    nativeEditorId = null,
+                    resourceId = "com.android.chrome:id/web_struct_y",
+                    bounds = "0 0 400 80",
+                    parent = 50,
+                    webEditorContainer = 80,
+                )
+                extraNodes = listOf(webB)
+            }
+            val (o2, v2, s2) = hWebB.observeSequence("가 ")
+            val resWebB = hWebB.runSequence("가 ", null, o2, v2, s2)
+            assertFalse(resWebB.success)
+            assertEquals("editor_identity_conflict", resWebB.summary)
+            assertTrue(hWebB.touched.isEmpty())
+        }
+    }
+
+    // === P1 Fix 3 (R4 P1 #2): verifyAdmittedContinuation allocates 0 GoalStates on unregistered X2+Z and quarantines X2 & Z ===
+    @Test fun p1a_35_verifyAdmittedContinuationZeroAllocOnUnregisteredForeignKeysAndQuarantinesAll() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val h = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "zalloc-x1", resourceId = "com.android.chrome:id/zalloc_y1")
+        }
+        val (o1, v1, s1) = h.observeSequence("가 ")
+        h.nowMs += 12_000L
+        // During renewal re-observe, frame swaps to brand-new unregistered X2+Z on same continuity anchor
+        h.onNextCapture = {
+            h.editor = h.editor.copy(nativeEditorId = "zalloc-x2", resourceId = "com.android.chrome:id/zalloc_z2")
+        }
+        val resSwap = h.runSequence("가 ", null, o1, v1, s1)
+        assertFalse(resSwap.success)
+        assertEquals("editor_identity_conflict", resSwap.summary)
+        assertEquals("editor_identity_conflict", resSwap.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(JsonPrimitive(1), resSwap.data["initial_proof_renewal_budget_used"]) // 0 refund
+        assertTrue(h.touched.isEmpty())
+        // CRITICAL: ZERO new GoalState allocated for unregistered X2+Z!
+        assertEquals(1, sharedLedger.trackedGoalCount())
+
+        // Subsequent independent requests for X2+Z, X2 alone, and Z alone MUST ALL fail closed!
+        val hX2Z = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "zalloc-x2", resourceId = "com.android.chrome:id/zalloc_z2")
+        }
+        val (o2, v2, s2) = hX2Z.observeSequence("가 ")
+        val resX2Z = hX2Z.runSequence("가 ", null, o2, v2, s2)
+        assertFalse(resX2Z.success)
+        assertEquals("editor_identity_conflict", resX2Z.summary)
+        assertTrue(hX2Z.touched.isEmpty())
+
+        val hX2Alone = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "zalloc-x2", resourceId = "")
+        }
+        val (o3, v3, s3) = hX2Alone.observeSequence("가 ")
+        val resX2Alone = hX2Alone.runSequence("가 ", null, o3, v3, s3)
+        assertFalse(resX2Alone.success)
+        assertEquals("editor_identity_conflict", resX2Alone.summary)
+        assertTrue(hX2Alone.touched.isEmpty())
+
+        val hZAlone = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = null, resourceId = "com.android.chrome:id/zalloc_z2")
+        }
+        val (o4, v4, s4) = hZAlone.observeSequence("가 ")
+        val resZAlone = hZAlone.runSequence("가 ", null, o4, v4, s4)
+        assertFalse(resZAlone.success)
+        assertEquals("editor_identity_conflict", resZAlone.summary)
+        assertTrue(hZAlone.touched.isEmpty())
+
+        // Tracked goals never grew past 1!
+        assertEquals(1, sharedLedger.trackedGoalCount())
+    }
+
+    // === P1 Fix 4 (R4 P1 #3): finalFrame unique->duplicate Y transition blocks commit, ordinal increment, checkpoint, and reclaim ===
+    @Test fun p1a_36_finalFrameUniqueToDuplicateTransitionBlocksCommitOrdinalAndCheckpointAndBlocksReclaim() = runBlocking {
+        val sharedLedger = InitialProofRenewalLedger()
+        val baseHarness = Harness(ledger = sharedLedger).apply {
+            editor = editor.copy(nativeEditorId = "final-x", resourceId = "com.android.chrome:id/final_y")
+        }
+        var postLastKeyCaptures = 0
+        val finalReadPort = object : ControlPort by baseHarness {
+            override suspend fun capture(): ControlFrame {
+                // After all 3 keys ("ㄱ", "ㅏ", "Space") are performed:
+                // 1st capture is actionNative's captureAfter (confirmedFrame -> passes),
+                // 2nd capture is finalFrame = port.capture() -> inject duplicate resource:Y!
+                if (baseHarness.touched.size == 3) {
+                    postLastKeyCaptures++
+                    if (postLastKeyCaptures == 2) {
+                        baseHarness.extraNodes = listOf(
+                            ControlNode(
+                                id = 2, text = "", resourceId = "com.android.chrome:id/final_y",
+                                className = "android.widget.EditText", editable = true, focused = false, focusable = true,
+                                enabled = true, empty = true, sourceWindowId = 10, sourcePackage = "com.android.chrome",
+                            ),
+                        )
+                    }
+                }
+                return baseHarness.capture()
+            }
+
+            override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+        }
+        val ctrl = GenericControl(finalReadPort, { baseHarness.allowed }, now = { baseHarness.nowMs }, initialProofRenewalLedger = sharedLedger)
+        val (o1, v1, s1) = baseHarness.observeSequence("가 ", targetControl = ctrl)
+        baseHarness.nowMs += 12_000L
+        val res = baseHarness.runSequence("가 ", null, o1, v1, s1, targetControl = ctrl)
+        assertFalse("finalFrame duplicate transition must fail", res.success)
+        assertEquals("editor_identity_conflict", res.summary)
+        assertEquals("editor_identity_conflict", res.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+        assertEquals(false, res.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+        assertEquals(JsonPrimitive(1), res.data["initial_proof_renewal_budget_used"]) // 0 refund!
+        val finalGoalKey = InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!
+        assertEquals(0, sharedLedger.confirmedKeyOrdinalFor(finalGoalKey)) // 0 ordinal increment!
+
+        // Checkpoint was cleared (NOT updated to "가 ") -> continuation with expected_prefix="가 " fails closed!
+        baseHarness.extraNodes = emptyList()
+        val (oCont, vCont, sCont) = baseHarness.observeSequence("나 ", targetControl = ctrl)
+        val resCont = baseHarness.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl)
+        assertFalse(resCont.success)
+        assertEquals("keyboard_sequence_prefix_unverified", resCont.summary)
+
+        // Subsequent expired-proof re-claim at the same empty checkpoint MUST be blocked (0 recapture, 0 dispatch, used==1)!
+        baseHarness.editor = baseHarness.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
+        val (oReclaim, vReclaim, sReclaim) = baseHarness.observeSequence("가 ", targetControl = ctrl)
+        val capturesBeforeReclaim = baseHarness.visualCaptures
+        val touchedBeforeReclaim = baseHarness.touched.size
+        baseHarness.nowMs += 12_000L
+        val resReclaim = baseHarness.runSequence("가 ", null, oReclaim, vReclaim, sReclaim, targetControl = ctrl)
+        assertFalse(resReclaim.success)
+        assertEquals("editor_identity_conflict", resReclaim.summary)
+        assertEquals(capturesBeforeReclaim, baseHarness.visualCaptures)
+        assertEquals(touchedBeforeReclaim, baseHarness.touched.size)
+        assertEquals(1, sharedLedger.usedFor(InitialProofRenewalLedger.resolveGoalEditorKey(baseHarness.capture())!!))
+    }
+
     // === P1-② (R4): In-flight perform() exception / CancellationException locks UNKNOWN across new observe & new session ===
     @Test fun p1a_10_inFlightPerformExceptionAndCancellationLockGoalAcrossNewObserveAndNewSession() = runBlocking {
         for (throwable in listOf(

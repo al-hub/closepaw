@@ -2344,6 +2344,22 @@ internal class GenericControl(
                 val confirmedFrame = verified
                     ?: return stop("keyboard_postcondition_unavailable", unknown = attempted == true)
                 if (!sessionCurrent()) return stop("control_session_changed_observe_again", unknown = true)
+                if (parsedRequest.reuseMaps) {
+                    val confirmedIdentity = InitialProofRenewalLedger.resolveEditorIdentity(confirmedFrame)
+                    initialProofRenewalLedger.verifyAdmittedContinuation(admittedLedgerHandle, confirmedIdentity)?.let { denial ->
+                        keyboardCheckpoint = null
+                        initialProofRenewalBudgetReason = denial.code
+                        admittedLedgerHandle = null
+                        return stop(
+                            when (denial) {
+                                InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
+                                else -> "editor_identity_conflict"
+                            },
+                            unknown = false,
+                        )
+                    }
+                    editorIdentity = confirmedIdentity
+                }
                 lastVerified = confirmedFrame
                 lastConfirmedProofId = proof.id
                 lastConfirmedDisplayGeneration = maxOf(lastConfirmedDisplayGeneration, proof.displayGeneration)
@@ -2394,6 +2410,22 @@ internal class GenericControl(
             result == null || result.text != expectedFinalText ||
             result.selectionStart != expectedFinalText.length || result.selectionEnd != expectedFinalText.length)
             return stop("keyboard_final_text_unconfirmed", unknown = touched)
+        if (parsedRequest.reuseMaps) {
+            val finalIdentity = InitialProofRenewalLedger.resolveEditorIdentity(finalFrame)
+            initialProofRenewalLedger.verifyAdmittedContinuation(admittedLedgerHandle, finalIdentity)?.let { denial ->
+                keyboardCheckpoint = null
+                initialProofRenewalBudgetReason = denial.code
+                admittedLedgerHandle = null
+                return stop(
+                    when (denial) {
+                        InitialProofRenewalDenialReason.UNKNOWN_OUTCOME_LOCKED -> "keyboard_goal_unknown_locked"
+                        else -> "editor_identity_conflict"
+                    },
+                    unknown = false,
+                )
+            }
+            editorIdentity = finalIdentity
+        }
         // The final read, not the earlier transient postcondition, owns the next observation.
         publish(finalFrame)
         checkpoint(finalFrame)
