@@ -2427,19 +2427,27 @@ internal class GenericControl(
         if (!sessionCurrent() || !sameImageConsent()) {
             keyboardCheckpoint = null
             current = null
-            admittedLedgerHandle = null
             return stop(authorityRevokedReason(), unknown = true)
-        }
-        // The final read, not the earlier transient postcondition, owns the next observation.
-        publish(finalFrame)
-        checkpoint(finalFrame)
-        if (reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
-            initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed)
         }
         editorIdentity?.takeIf { it.primaryKey != null }?.let { identity ->
             initialProofRenewalBudgetUsed = initialProofRenewalLedger.usedFor(identity)
         }
+        // The final read, not the earlier transient postcondition, owns the next observation.
+        publish(finalFrame)
+        checkpoint(finalFrame)
         if (!sessionCurrent() || !sameImageConsent()) {
+            keyboardCheckpoint = null
+            current = null
+            return stop(authorityRevokedReason(), unknown = true)
+        }
+        val progressRecorded = if (parsedRequest.reuseMaps && admittedLedgerHandle != null && confirmed > 0) {
+            initialProofRenewalLedger.recordConfirmedProgress(admittedLedgerHandle, confirmed) {
+                sessionCurrent() && sameImageConsent()
+            }
+        } else {
+            sessionCurrent() && sameImageConsent()
+        }
+        if (!progressRecorded) {
             keyboardCheckpoint = null
             current = null
             return stop(authorityRevokedReason(), unknown = true)

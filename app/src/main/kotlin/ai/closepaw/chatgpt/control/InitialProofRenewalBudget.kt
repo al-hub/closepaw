@@ -817,17 +817,29 @@ internal class InitialProofRenewalLedger(
 
     /**
      * Advances checkpoint ordinal ONLY on the exact healthy, continuity-verified [GoalState]
-     * pinned by [handle]. Key-only progress recording is intentionally unsupported.
+     * pinned by [handle] while [authorized] still holds under [lock]. If [authorized] fails,
+     * locks and quarantines the handle state with ZERO ordinal advancement and returns `false`.
+     * Key-only progress recording is intentionally unsupported.
      */
-    fun recordConfirmedProgress(handle: GoalLedgerHandle?, confirmedKeysDelta: Int) {
-        if (handle == null || confirmedKeysDelta <= 0) return
-        synchronized(lock) {
-            val state = handle.state
-            if (!state.unknownLocked && !state.quarantined && !state.continuityBroken &&
-                handle.continuityAnchor == state.anchorContinuity) {
-                state.confirmedKeyOrdinal += confirmedKeysDelta
+    fun recordConfirmedProgress(
+        handle: GoalLedgerHandle?,
+        confirmedKeysDelta: Int,
+        authorized: () -> Boolean = { true },
+    ): Boolean = synchronized(lock) {
+        if (!authorized()) {
+            handle?.state?.let {
+                it.unknownLocked = true
+                quarantineStateLocked(it)
             }
+            return false
         }
+        if (handle == null || confirmedKeysDelta <= 0) return true
+        val state = handle.state
+        if (!state.unknownLocked && !state.quarantined && !state.continuityBroken &&
+            handle.continuityAnchor == state.anchorContinuity) {
+            state.confirmedKeyOrdinal += confirmedKeysDelta
+        }
+        true
     }
 
     private fun recordUnknownAliasLocked(aliasKey: GoalEditorKey) {

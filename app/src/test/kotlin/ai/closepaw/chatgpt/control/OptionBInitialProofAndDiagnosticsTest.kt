@@ -2581,6 +2581,91 @@ class OptionBInitialProofAndDiagnosticsTest {
             val resCont = baseHarness.runSequence("나 ", "가 ", oCont, vCont, sCont, targetControl = ctrl)
             assertFalse(resCont.success)
             assertEquals("keyboard_sequence_prefix_unverified", resCont.summary)
+
+            // Case B: finalFrame capture AND publish(finalFrame)/checkpoint(finalFrame) succeed, then image
+            // consent is revoked right after publish (call #3 after finalFrame) OR inside recordConfirmedProgress's
+            // authorized lambda (call #4 after finalFrame) -> screen_share_revoked, outcome_unknown=true,
+            // current=null, keyboardCheckpoint=null, ordinal==0, and UNKNOWN-locked against reclaim!
+            for (revokeAtSessionCallAfterFinalFrame in listOf(3, 4)) {
+                ImageRevocationAuthority.grantConsent()
+                val ledgerB = InitialProofRenewalLedger()
+                val hB = Harness(ledger = ledgerB).apply {
+                    editor = editor.copy(
+                        nativeEditorId = "consent-postpub-$revokeAtSessionCallAfterFinalFrame",
+                        resourceId = "com.android.chrome:id/consent_postpub_$revokeAtSessionCallAfterFinalFrame",
+                    )
+                }
+                var finalFrameDone = false
+                var postLastKeyCapturesB = 0
+                var sessionChecksAfterFinal = 0
+                val postPubPort = object : ControlPort by hB {
+                    override suspend fun capture(): ControlFrame {
+                        val frame = hB.capture()
+                        if (hB.touched.size == 3) {
+                            postLastKeyCapturesB++
+                            if (postLastKeyCapturesB == 2) {
+                                finalFrameDone = true
+                            }
+                        }
+                        return frame
+                    }
+
+                    override suspend fun captureAfter(frame: ControlFrame, input: JsonObject): ControlFrame = capture()
+
+                    override fun session(): ControlSession {
+                        if (finalFrameDone) {
+                            sessionChecksAfterFinal++
+                            if (sessionChecksAfterFinal == revokeAtSessionCallAfterFinalFrame) {
+                                ImageRevocationAuthority.revokeConsent()
+                            }
+                        }
+                        return hB.active
+                    }
+                }
+                val ctrlB = GenericControl(postPubPort, { hB.allowed }, now = { hB.nowMs }, initialProofRenewalLedger = ledgerB)
+                val (oB, vB, sB) = hB.observeSequence("가 ", targetControl = ctrlB)
+                hB.nowMs += 12_000L
+                val resB = hB.runSequence("가 ", null, oB, vB, sB, targetControl = ctrlB)
+                assertFalse("revoke@$revokeAtSessionCallAfterFinalFrame must fail closed", resB.success)
+                assertEquals("screen_share_revoked", resB.summary)
+                assertEquals(true, resB.data["outcome_unknown"]?.jsonPrimitive?.boolean)
+                assertEquals(ControlSession.State.ACTIVE, hB.active.state)
+
+                // current MUST have been cleared (observation_required on stale/published obs reuse)
+                val staleAction = ctrlB.action(buildJsonObject {
+                    put("action", "click")
+                    put("session_id", hB.active.id)
+                    put("observation_id", oB)
+                    put("node_id", 1)
+                })
+                assertFalse(staleAction.success)
+                assertEquals("observation_required", staleAction.data["reason_code"]?.jsonPrimitive?.content)
+
+                // Ordinal MUST be 0 AND ledger MUST be UNKNOWN-locked!
+                val idB = InitialProofRenewalLedger.resolveEditorIdentity(hB.capture())!!
+                assertEquals(0, ledgerB.confirmedKeyOrdinalFor(idB.primaryKey!!))
+                assertTrue(ledgerB.isScopeUnknownLocked(idB))
+
+                // Checkpoint cleared AND subsequent expired-proof reclaim blocked with UNKNOWN_OUTCOME_LOCKED!
+                ImageRevocationAuthority.grantConsent()
+                finalFrameDone = false
+                val (oContB, vContB, sContB) = hB.observeSequence("나 ", targetControl = ctrlB)
+                val resContB = hB.runSequence("나 ", "가 ", oContB, vContB, sContB, targetControl = ctrlB)
+                assertFalse(resContB.success)
+                assertEquals("keyboard_sequence_prefix_unverified", resContB.summary)
+
+                hB.editor = hB.editor.copy(text = "", selectionStart = 0, selectionEnd = 0)
+                val (oRecB, vRecB, sRecB) = hB.observeSequence("가 ", targetControl = ctrlB)
+                val capBeforeRecB = hB.visualCaptures
+                val touchedBeforeRecB = hB.touched.size
+                hB.nowMs += 12_000L
+                val resRecB = hB.runSequence("가 ", null, oRecB, vRecB, sRecB, targetControl = ctrlB)
+                assertFalse(resRecB.success)
+                assertEquals("keyboard_goal_unknown_locked", resRecB.summary)
+                assertEquals("unknown_outcome_locked", resRecB.data["initial_proof_renewal_budget_reason"]?.jsonPrimitive?.content)
+                assertEquals(capBeforeRecB, hB.visualCaptures)
+                assertEquals(touchedBeforeRecB, hB.touched.size)
+            }
         } finally {
             ImageRevocationAuthority.grantConsent()
         }
